@@ -73,7 +73,11 @@ Two curves are derived from a ranking. The MoRF curve marginalizes the most rele
 
 The search works on the raw response of the model and on nothing else, as in segment perturbation, namely the probability the model assigns to the class it predicted before any perturbation. Ground truth never enters, which keeps explanations independent of the error of the model.
 
+<<<<<<< HEAD
 Normalization never enters the optimization, since a scale that depends on the ranking being scored would change what is being maximized. Explanations and figures report the curves on the raw response of the model, the probability of the explained class, because rescaling them hid a failure the package now reports openly, namely a curve that plunges to the floor of a rescaled axis while the probability it describes never moved. The convention of the perturbation curve literature remains available through `Objective.normalize`, which places the response of the unperturbed image at one and the response of the fully marginalized image at zero. Both anchors belong to the model and the instance rather than to a ranking, so every ranking scored on the same image shares them, and they are stored on every explanation as `anchor_high` and `anchor_low`.
+=======
+Normalization never enters the optimization, since a scale that depends on the ranking being scored would change what is being maximized. It is applied afterwards, for reporting and for drawing, and it follows the convention of the perturbation curve literature. The response of the unperturbed image is placed at one and the response of the fully marginalized image at zero. Both anchors belong to the model and the instance rather than to a ranking, so every ranking scored on the same image shares them. The reported score is the optimized score divided by one positive constant, and no ordering can change. Reported curves therefore start at one and stay inside the unit interval, so figures from different images, models and problems can be read on the same axis.
+>>>>>>> c1ef0277f2362d74284bfb04cc7a95c55ec1f3e0
 
 The anchors are read off a reference sweep that marginalizes every segment on its own and then follows the resulting greedy ordering cumulatively, which also produces the fully marginalized response. The anchors are always the extremes the sweep observed, so nothing is ever clipped, and should the response climb substantially above the unperturbed one, a warning names the cause. That warning is worth reading rather than silencing, because on images it usually means the substitution left a patch the model reads with confidence, and `marginalization="auto"` is the direct remedy.
 
@@ -143,17 +147,29 @@ X = preprocess(images, masks)                        # the model sees the anatom
 explanation = explainer.explain(X[i], mask=roi[i])  # the ranking stays inside it
 ```
 
+<<<<<<< HEAD
 The mask reaches the explainer through three routes, namely a per-call argument on `explain`, `segment`, `inspect`, `score_ranking` and `build_objective`, the `mask` argument of the constructor when one segment serves every image, and `segmentation_params` when it is more natural to group it with the other segmentation settings. It must be binary, as booleans or as zeros with ones or 255, so a mask stored as bytes needs no conversion, while a soft mask is refused since its threshold is a decision for the caller. It must also cover the image it restricts at the same resolution, since a mask computed elsewhere would otherwise name pixels that are not the ones it ranks. A region given beside a ready partition or a label map confines it, and a region given twice is refused.
 
 Segments are then grown inside the segment alone and every pixel outside stays out of the partition, with a label of minus one. Such a pixel can never enter a ranking and is never marginalized, so the confinement is structural rather than a filter applied afterwards.
 
 On the bundled problem, the effect is stark. The same architecture reaches 0.938 on the whole image and 0.916 on the lung fields, and seventy-two percent of the pixels the unrestricted model relies on lie outside the lungs. The accuracy the first stage costs is the shortcut it removes.
+=======
+The mask reaches the explainer through three routes, namely a per-call argument on `explain`, `segment`, `inspect`, `score_ranking` and `build_objective`, the `mask` argument of the constructor when one segment serves every image, and `segmentation_params` when it is more natural to group it with the other segmentation settings. It is read a boolean, so a mask stored as bytes needs no conversion, and it must cover the image it restricts at the same resolution, since a mask computed elsewhere would otherwise name pixels that are not the ones it ranks.
+
+Segments are then grown inside the segment alone and every pixel outside stays out of the partition, with a label of minus one. Such a pixel can never enter a ranking and is never marginalized, so the confinement is structural rather than a filter applied afterwards.
+
+On the bundled problem, the effect is stark. The same architecture reaches 0.935 on the whole image and 0.912 on the lung fields, and sixty-five percent of the pixels the unrestricted model relies on lie outside the lungs. The accuracy the first stage costs is the shortcut it removes.
+>>>>>>> c1ef0277f2362d74284bfb04cc7a95c55ec1f3e0
 
 Where masks are not given, the first stage is a segmentation network, typically a U-Net, and nothing downstream changes. The bundled dataset carries expert annotations, so the demonstration loads them instead. The bundled sample carries one mask for each of its 3,166 images. `load_dataset` reads them whole or not at all, and an incomplete or non-binary mask tree is an error naming the first file at fault. Pass `masks=False` to load the images alone.
 
 ## Marginalizing a segment
 
+<<<<<<< HEAD
 Marginalizing a tabular feature is easy, since one statistic of the training column carries no instance-level information. An image segment is harder. A flat patch is itself a pattern, and a model may read the sharp contour it leaves behind as evidence for some class, which keeps the marginalized image informative and the curve misleading. Eighteen operators are available in two families, and the right one is problem-dependent.
+=======
+Marginalizing a tabular feature is easy, since one statistic of the training column carries no instance-level information. An image segment is harder. A flat patch is itself a pattern, and a model may read the sharp contour it leaves behind as evidence for some class, which keeps the marginalized image informative and the curve misleading. Fifteen operators are available in two families, and the right one is problem-dependent.
+>>>>>>> c1ef0277f2362d74284bfb04cc7a95c55ec1f3e0
 
 ** Class-agnostic operators** erase the content of a segment without steering the prediction anywhere. A ranking obtained this way answers which segments the prediction relies on, which is the question the method was designed for. These are the default.
 
@@ -186,7 +202,11 @@ Every constant reads the statistics of the channel it is writing into rather tha
 
 Two further controls apply to every operator. `n_replicas` averages the response over several substitutions, which approximates the expectation the method is defined on rather than the output at one arbitrary point, at a cost that grows linearly with the sample. `taper` blends the substituted values into the surrounding image across a band of pixels measured inwards from the border of a segment, which removes the sharp contour a flat patch introduces. Convolutional models react strongly to edges, so part of a measured degradation can be a boundary artifact rather than lost evidence, and the default of zero reproduces the published behavior. A band wider than the interior of the smallest segment is refused, since those segments would never be fully neutralized.
 
+<<<<<<< HEAD
 No single operator fits every problem. Setting `marginalization="auto"` runs the search once per candidate and keeps the highest degradation score, which treats the choice as a per-instance hyperparameter. The candidates are six cheap class-agnostic operators, `mean`, `min`, `max`, `blur`, `segment_mean` and `road`, together with the class-directed `lowneg`. The winner may therefore belong to either family, so `explanation.interpretation` states which reading applies, and `explanation.perturbation["trials"]` reports what each candidate achieved. Passing a list of names restricts the candidates, for instance to the class-agnostic ones alone.
+=======
+No single operator fits every problem. Setting `marginalization="auto"` runs the search once per candidate and keeps the highest degradation score, which treats the choice as a per-instance hyperparameter. The candidates are the cheap class-agnostic operators, so the reading of the ranking never changes without the user asking, and `explanation.perturbation["trials"]` reports what each of them achieved.
+>>>>>>> c1ef0277f2362d74284bfb04cc7a95c55ec1f3e0
 
 ## The noise region and the recovery of fidelity
 
@@ -422,7 +442,11 @@ The tests of the PyTorch and Keras paths run when those frameworks are installed
 | --- | --- | --- | --- |
 | `model` | required | A fitted classifier of any of the four families, or any object whose output method is named through `output_fn`. | The explainer is agnostic to the model family and only queries its outputs. A model is always required, since the explanation describes it. |
 | `X_train` | required | Array shaped `(n, height, width)` or `(n, height, width, n_channels)`, already preprocessed as the model expects. | Source of the marginalization values. The images explained afterwards never contribute statistics. |
+<<<<<<< HEAD
 | `y_train` | `None` | `None` or an array of labels. | Needed by the class-directed operators, which draw their substitution from the classes other than the one being explained. Each label names a class or gives the integer position of its column, and labels that fit neither reading, or fit both in disagreement, are refused at construction. |
+=======
+| `y_train` | `None` | `None` or an array of labels. | Needed by the class-directed operators alone, which draw their substitution from the classes other than the one being explained. |
+>>>>>>> c1ef0277f2362d74284bfb04cc7a95c55ec1f3e0
 | `output_fn` | `None` | `None`, the name of a method of the model, or a callable receiving the batch. | Names the method that produces the outputs, for cases where the detection would pick the wrong one. A callable takes full responsibility for the conversion of the input. |
 | `output` | `"auto"` | `"auto"`, `"proba"`, `"logits"`. | Whether the model already returns probabilities. `"auto"` lets a probe batch decide, and a softmax is applied only when the raw output leaves the probability simplex. |
 | `channels_first` | `"auto"` | `"auto"`, `True`, `False`. | Whether the model expects the channel axis before the two spatial axes. `"auto"` uses the convention of the framework, channels first for PyTorch and channels last for every other model, with no second attempt. |
