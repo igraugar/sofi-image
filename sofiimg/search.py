@@ -30,10 +30,8 @@ _TOLERANCE = 1e-12
 def _progress_bar(total: int, enabled: bool, description: str):
     if not enabled:
         return None
-    try:
-        from tqdm.auto import tqdm
-    except ImportError:  # pragma: no cover - progress reporting is optional
-        return None
+    from tqdm.auto import tqdm
+
     return tqdm(total=total, desc=description, leave=False)
 
 

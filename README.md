@@ -1,6 +1,6 @@
 # Sparseness Optimized Feature Importance for Image Classification
 
-Sparseness Optimized Feature Importance (SOFI) is a model agnostic, declarative post hoc explainer. An explanation takes the form of a ranking of image segments, and its quality is the degradation score obtained after cumulative marginalization. This package is the image counterpart of `sofits`. It supports grayscale and color problems, confines both the ranking and the marginalization to a region of interest when one is given, and works with any classifier that yields class probabilities, including every convolutional network, vision transformer and hybrid backbone published through `torchvision`, `timm`, `transformers` and Keras.
+Sparseness Optimized Feature Importance (SOFI) is a model-agnostic, declarative post hoc explainer. An explanation takes the form of a ranking of image segments, and its quality is the degradation score obtained after cumulative marginalization. This package is the image counterpart of `sofits`. It supports grayscale and color problems, confines both the ranking and the marginalization to a region of interest when one is given, and works with any classifier that yields class probabilities, including every convolutional network, vision transformer and hybrid backbone published through `torchvision`, `timm`, `transformers` and Keras.
 
 ## Installation
 
@@ -73,25 +73,25 @@ Two curves are derived from a ranking. The MoRF curve marginalizes the most rele
 
 The search works on the raw response of the model and on nothing else, as in segment perturbation, namely the probability the model assigns to the class it predicted before any perturbation. Ground truth never enters, which keeps explanations independent of the error of the model.
 
-Normalization never enters the optimization, since a scale that depends on the ranking being scored would change what is being maximized. It is applied afterwards, for reporting and for drawing, and it follows the convention of the perturbation curve literature. The response of the unperturbed image is placed at one and the response of the fully marginalized image at zero. Both anchors belong to the model and the instance rather than to a ranking, so every ranking scored on the same image shares them, the reported score is the optimized score divided by one positive constant, and no ordering can change. Reported curves therefore start at one and stay inside the unit interval, so figures from different images, models and problems can be read on the same axis.
+Normalization never enters the optimization, since a scale that depends on the ranking being scored would change what is being maximized. Explanations and figures report the curves on the raw response of the model, the probability of the explained class, because rescaling them hid a failure the package now reports openly, namely a curve that plunges to the floor of a rescaled axis while the probability it describes never moved. The convention of the perturbation curve literature remains available through `Objective.normalize`, which places the response of the unperturbed image at one and the response of the fully marginalized image at zero. Both anchors belong to the model and the instance rather than to a ranking, so every ranking scored on the same image shares them, and they are stored on every explanation as `anchor_high` and `anchor_low`.
 
-The anchors are read off a reference sweep that marginalizes every segment on its own and then follows the resulting greedy ordering cumulatively, which also produces the fully marginalized response. Should the response climb substantially above the unperturbed one, the scale widens to the extremes the sweep observed and a warning names the cause, so that a curve is never flattened against a false ceiling. That warning is worth reading rather than silencing, because on images it usually means the substitution left a patch the model reads with confidence, and `marginalization="auto"` is the direct remedy.
+The anchors are read off a reference sweep that marginalizes every segment on its own and then follows the resulting greedy ordering cumulatively, which also produces the fully marginalized response. The anchors are always the extremes the sweep observed, so nothing is ever clipped, and should the response climb substantially above the unperturbed one, a warning names the cause. That warning is worth reading rather than silencing, because on images it usually means the substitution left a patch the model reads with confidence, and `marginalization="auto"` is the direct remedy.
 
 ## Two diagnostics beside the score
 
-A degradation score says how the two curves separate. It says nothing about whether the model moved at all, and nothing about where the curve ends. On images both omissions matter, and every explanation therefore carries two further figures.
+A degradation score says how the two curves separate. It says nothing about whether the model moved at all, and nothing about where the curve ends. On images, both omissions matter, and every explanation therefore carries two further figures.
 
-`explanation.drop` is how far the response falls at its lowest, as a fraction of where it started. An operator that leaves the response within a thousandth of its starting value still produces a curve, because reporting maps the highest response observed onto one and the lowest onto zero, and that mapping stretches a range of a few thousandths across the whole unit interval. The score is then large and describes numerical noise. On the bundled problem the two highest scoring operators, at 0.81 and 0.77, both move the model by one thousandth and never change the predicted class.
+`explanation.drop` is how far the response falls at its lowest, as a fraction of where it started. An operator that leaves the response within a thousandth of its starting value still produces a curve, and once that curve is rescaled onto the unit interval, through `Objective.normalize` or in a comparison drawn on that scale, a range of a few thousandths fills the whole axis. The normalized score is then large and describes numerical noise. On the bundled problem, measured on that normalized scale, the two highest scoring operators are `segment_mean` and `road`, at 0.83 and 0.81, while they move the model by less than one thousandth and never change the predicted class.
 
-`explanation.surge` is how far the response climbs back once every segment has been marginalized, on the same scale. The last point of a curve is the response to an image in which everything has been replaced, and that image is uninformative only when the model does not read it as a member of the explained class. A flat field or a uniformly blurred image is not a radiograph with pieces removed, it is a different kind of object, and the response there owes nothing to the evidence taken away. The constants recover almost completely on the bundled problem, ending within five percent of where they began.
+`explanation.surge` is how far the response climbs back once every segment has been marginalized, on the same scale. The last point of a curve is the response to an image in which everything has been replaced, and that image is uninformative only when the model does not read it as a member of the explained class. A flat field or a uniformly blurred image is not a radiograph with pieces removed, it is a different kind of object, and the response there owes nothing to the evidence taken away. The constants recover almost completely on the bundled problem, ending within two percent of where they began.
 
-These two figures are also how a reader decides which images are worth explaining at all, since a curve that never moves or that ends where it began cannot be presented as progressive evidence removal whatever the ranking is. The package reports them and leaves the choice to the analyst. `marginalization="auto"` screens on both before comparing any area. A candidate must fall by at least `min_drop` and end below `surge_tolerance`, and the score is maximized only among what survives. A small surge stays admissible on purpose, since marginalizing a segment that holds nothing but noise can genuinely help the classifier, so a curve is not required to be monotone, only to end near its floor. When nothing survives, the failure is named in a warning rather than hidden behind a number.
+These two figures are also how a reader decides which images are worth explaining at all, since a curve that never moves or that ends where it began cannot be presented as progressive evidence removal whatever the ranking is. The package reports them and leaves the choice to the analyst. `marginalization="auto"` screens on both before comparing any area. A candidate must fall by at least `min_drop` and end below `surge_tolerance`, and the score is maximized only among what survives. A small surge stays admissible on purpose, since marginalizing a segment that holds nothing but noise can genuinely help the classifier, so a curve is not required to be monotone, only to end near its floor. When nothing survives, the run stops with an `InadmissibleOperatorError` that lists every candidate and the reason it failed, rather than returning a number no operator can support.
 
 Two operators are built for this. `stable_constant` keeps the substitution a constant and chooses which one on the terminal criterion alone, assembling a grid of candidates spanning the training range, building the fully marginalized image for each, and keeping the one whose terminal response is lowest. That is a single batched query of a dozen images, paid once per image and independent of the segment count, and it warns when no constant avoids the surge. `lowneg` draws a reference at random from the training images the model scores lowest for the explained class, holds it fixed, and replaces each segment with the spatially corresponding patch, so every substitution is a real piece of a real image the model already reads as belonging elsewhere and the terminal state is the reference itself.
 
 ## The sparsity rate
 
-The sparsity rate is the number of segments that must be marginalized before the predicted class changes, divided by the segment count, so lower values denote sparser explanations. A ranking whose cumulative marginalization never changes the class receives a rate of one and a position of `None`, and the two outcomes are reported separately rather than conflated. The same measure applied to the reversed ranking is reported by `lerf_sparsity_rate`, and the distance between the two is what the ordering buys. The figure marks both events with a star, one on each curve.
+The sparsity rate is the number of segments that must be marginalized before the predicted class changes, divided by the segment count, so lower values denote sparser explanations. A ranking whose cumulative marginalization never changes the class receives a rate of one and a position of `None`, and the two outcomes are reported separately rather than conflated. The same measure applied to the reversed ranking is reported by `lerf_sparsity_rate`, and the distance between the two is what the ordering buys. The change is always measured against the class predicted before any perturbation. When `label` names another class, the curves follow that class while the sparsity rate still counts the segments needed before the original prediction changes, and a warning says so. The figure marks both events with a star, one on each curve.
 
 ## Declaring the segments
 
@@ -103,7 +103,7 @@ Segments are the unit of interpretation and they belong to the user. A radiologi
 | `"mask"` | An integer label map supplied by the user | `mask` |
 | an array | Read directly as the label map | none |
 
-SLIC is the only procedure the package offers. The alternatives of `scikit-image` and the rectangular patch grid were removed rather than kept as options, since a second vocabulary that no one uses is a maintenance cost and a distraction from the two choices that matter, namely the segment count and the region of interest. Segments computed by another library still enter, as a label map.
+SLIC is the only procedure the package offers. The alternatives of `scikit-image` and the rectangular patch grid were removed rather than kept as options, since a second vocabulary that no one uses is a maintenance cost and a distraction from the two choices that matter, namely the segment count and the region of interest. Segments computed by another library still enter as a label map.
 
 ```python
 from sofiimg import SOFIExplainer, segmentation_from_mask
@@ -115,9 +115,9 @@ explainer = SOFIExplainer(model, X_train, segmentation="slic",
 explainer = SOFIExplainer(model, X_train, segmentation=segmentation_from_mask(labels))
 ```
 
-The segment count is the most consequential setting and more is not simply better. A coarse partition names a large share of the anatomy, because the smallest thing it can point at is already large, and refining it shrinks the area the explanation claims. Against that, the search space is the factorial of the count, so the same budget explores an ever smaller fraction of it and the ranking becomes less trustworthy, while the queries and the runtime grow. The degradation score does none of the work one might expect here: across a sweep from nine to seventy-five segments on the bundled problem it moves between 0.47 and 0.55 with no trend, so it neither rewards nor penalizes a finer partition and cannot be used to choose one. Scores obtained under different partitions are not comparable, since each is an area over a different number of steps. The sparsity rate stays comparable, since it is a fraction of the partition rather than a count, and it falls from 0.44 to 0.12 across the same sweep.
+The segment count is the most consequential setting and more is not simply better. A coarse partition names a large share of the anatomy, because the smallest thing it can point at is already large, and refining it shrinks the area the explanation claims. Against that, the search space is the factorial of the count, so the same budget explores an ever smaller fraction of it and the ranking becomes less trustworthy, while the queries and the runtime grow. The degradation score does none of the work one might expect here. Across a sweep from nine to seventy-eight segments on the bundled problem it climbs from 0.39 to 0.67 at thirty-eight segments and then settles near 0.63, which cannot be used to choose a partition. Scores obtained under different partitions are not comparable, since each is an area over a different number of steps. The sparsity rate stays comparable, since it is a fraction of the partition rather than a count, and it falls from 0.44 to 0.18 across the same sweep.
 
-SLIC clusters pixels in a space that joins color to position, so a segment is homogeneous in appearance and compact in the plane. Both properties matter. Homogeneity makes a segment a plausible unit of meaning rather than an arbitrary window, and compactness keeps it small enough to point at. The procedure returns a count close to the one requested rather than equal to it, since clusters are seeded on a grid and small ones are absorbed afterwards, and a large shortfall is announced.
+SLIC clusters pixels in a space that joins color to position, so a segment is homogeneous in appearance and compact in the plane. Both properties matter. Homogeneity makes a segment a plausible unit of meaning rather than an arbitrary window, and compactness keeps it small enough to point at. The procedure returns a count close to the one requested rather than equal to it, since clusters are seeded on a grid and small ones are absorbed afterwards, and a large shortfall is announced with a warning.
 
 `compactness` weighs the spatial term against the color term. The default of `0.2` suits the unit interval that the segmentation step maps the values onto internally, so the same setting works whether the array handed to the explainer is scaled or standardized. A value near ten belongs to the CIELAB space that `convert2lab=True` produces, where the color term spans a hundred units rather than one. The default of `scikit-image` assumes that space, and using it on a grayscale radiograph collapses the partition into a plain square grid.
 
@@ -136,26 +136,26 @@ The package answers this with a `mask` argument, and the demonstration pairs it 
 | Region of interest | the image into the anatomy of interest and everything else | the data and the model, so it belongs outside the package |
 | Segments to rank | that anatomy into segments | the explainer, through `mask` |
 
-The first stage restricts what the classifier may look at, by multiplying the image with a binary mask before the model ever sees it. The second restricts what the explanation may talk about. Neither is useful alone, since a model that reads the shoulder cannot be explained honestly inside the lungs, and a model that reads only the lungs still needs its evidence localized within them.
+The first stage restricts what the classifier may look at by multiplying the image with a binary mask before the model ever sees it. The second restricts what the explanation may talk about. Neither is useful alone, since a model that reads the shoulder cannot be explained honestly inside the lungs, and a model that reads only the lungs still needs its evidence localized within them.
 
 ```python
 X = preprocess(images, masks)                        # the model sees the anatomy alone
 explanation = explainer.explain(X[i], mask=roi[i])  # the ranking stays inside it
 ```
 
-The mask reaches the explainer through three routes, namely a per-call argument on `explain`, `segment`, `inspect`, `score_ranking` and `build_objective`, the `mask` argument of the constructor when one segment serves every image, and `segmentation_params` when it is more natural to group it with the other segmentation settings. It is read as boolean, so a mask stored as bytes needs no conversion, and it must cover the image it restricts at the same resolution, since a mask computed elsewhere would otherwise name pixels that are not the ones it ranks.
+The mask reaches the explainer through three routes, namely a per-call argument on `explain`, `segment`, `inspect`, `score_ranking` and `build_objective`, the `mask` argument of the constructor when one segment serves every image, and `segmentation_params` when it is more natural to group it with the other segmentation settings. It must be binary, as booleans or as zeros with ones or 255, so a mask stored as bytes needs no conversion, while a soft mask is refused since its threshold is a decision for the caller. It must also cover the image it restricts at the same resolution, since a mask computed elsewhere would otherwise name pixels that are not the ones it ranks. A region given beside a ready partition or a label map confines it, and a region given twice is refused.
 
 Segments are then grown inside the segment alone and every pixel outside stays out of the partition, with a label of minus one. Such a pixel can never enter a ranking and is never marginalized, so the confinement is structural rather than a filter applied afterwards.
 
-On the bundled problem the effect is stark. The same architecture reaches 0.935 on the whole image and 0.912 on the lung fields, and sixty-five percent of the pixels the unrestricted model relies on lie outside the lungs. The accuracy the first stage costs is the shortcut it removes.
+On the bundled problem, the effect is stark. The same architecture reaches 0.938 on the whole image and 0.916 on the lung fields, and seventy-two percent of the pixels the unrestricted model relies on lie outside the lungs. The accuracy the first stage costs is the shortcut it removes.
 
-Where masks are not given, the first stage is a segmentation network, typically a U-Net, and nothing downstream changes. The bundled dataset carries expert annotations, so the demonstration loads them instead.
+Where masks are not given, the first stage is a segmentation network, typically a U-Net, and nothing downstream changes. The bundled dataset carries expert annotations, so the demonstration loads them instead. The bundled sample carries one mask for each of its 3,166 images. `load_dataset` reads them whole or not at all, and an incomplete or non-binary mask tree is an error naming the first file at fault. Pass `masks=False` to load the images alone.
 
 ## Marginalizing a segment
 
-Marginalizing a tabular feature is easy, since one statistic of the training column carries no instance level information. An image segment is harder. A flat patch is itself a pattern, and a model may read the sharp contour it leaves behind as evidence for some class, which keeps the marginalized image informative and the curve misleading. Fifteen operators are available in two families, and the right one is problem dependent.
+Marginalizing a tabular feature is easy, since one statistic of the training column carries no instance-level information. An image segment is harder. A flat patch is itself a pattern, and a model may read the sharp contour it leaves behind as evidence for some class, which keeps the marginalized image informative and the curve misleading. Eighteen operators are available in two families, and the right one is problem-dependent.
 
-**Class agnostic operators** erase the content of a segment without steering the prediction anywhere. A ranking obtained this way answers which segments the prediction relies on, which is the question the method was designed for. These are the default.
+** Class-agnostic operators** erase the content of a segment without steering the prediction anywhere. A ranking obtained this way answers which segments the prediction relies on, which is the question the method was designed for. These are the default.
 
 | Name | Substitution |
 | --- | --- |
@@ -166,9 +166,10 @@ Marginalizing a tabular feature is easy, since one statistic of the training col
 | `"segment_mean"` | The average color of the segment itself, which erases texture and keeps brightness |
 | `"blur"` | The blurred image restricted to the segment, which introduces no contour, driven by `sigma` |
 | `"inpaint"` | A biharmonic reconstruction from the border of the segment, the most faithful and the most expensive |
+| `"road"` | The noisy linear imputation of the ROAD evaluation, with the noise drawn once per segment and replica |
 | `"background"` | The matching pixels of several training images, averaged over the draws |
 
-Every constant reads the statistic of the channel it is writing into rather than a value pooled over all of them. A pipeline that standardizes with the constants of a pretrained backbone leaves the channels centered on different values, so a pooled constant would neutralize one channel while introducing a visible cast in another. The two coincide when the image is grayscale.
+Every constant reads the statistics of the channel it is writing into rather than a value pooled over all of them. A pipeline that standardizes with the constants of a pretrained backbone leaves the channels centered on different values, so a pooled constant would neutralize one channel while introducing a visible cast in another. The two coincide when the image is grayscale.
 
 `"blur"` is the image counterpart of the `"linear"` operator of the time series package, since both remove the content of a segment while leaving the boundary continuous, and `"linear"` is accepted as an alias so that code written against one package reads the other. `"background"` assumes the images are registered, which radiographs of one protocol are and photographs of arbitrary scenes are not.
 
@@ -183,17 +184,17 @@ Every constant reads the statistic of the channel it is writing into rather than
 | `"opposite_mean"` | The matching pixels of the mean image of the other classes |
 | `"nearest_unlike"` | The matching pixels of the nearest training image of another class |
 
-Two further controls apply to every operator. `n_replicas` averages the response over several substitutions, which approximates the expectation the method is defined on rather than the output at one arbitrary point, at a cost that grows linearly with the sample. `taper` blends the substituted values into the surrounding image across a band of pixels measured inwards from the border of a segment, which removes the sharp contour a flat patch introduces. Convolutional models react strongly to edges, so part of a measured degradation can be a boundary artifact rather than lost evidence, and the default of zero reproduces the published behavior. A band wider than the interior of the smallest segment is announced, since those segments would never be fully neutralized.
+Two further controls apply to every operator. `n_replicas` averages the response over several substitutions, which approximates the expectation the method is defined on rather than the output at one arbitrary point, at a cost that grows linearly with the sample. `taper` blends the substituted values into the surrounding image across a band of pixels measured inwards from the border of a segment, which removes the sharp contour a flat patch introduces. Convolutional models react strongly to edges, so part of a measured degradation can be a boundary artifact rather than lost evidence, and the default of zero reproduces the published behavior. A band wider than the interior of the smallest segment is refused, since those segments would never be fully neutralized.
 
-No single operator fits every problem. Setting `marginalization="auto"` runs the search once per candidate and keeps the highest degradation score, which treats the choice as a per instance hyperparameter. The candidates are the cheap class agnostic operators, so the reading of the ranking never changes without the user asking, and `explanation.perturbation["trials"]` reports what each of them achieved.
+No single operator fits every problem. Setting `marginalization="auto"` runs the search once per candidate and keeps the highest degradation score, which treats the choice as a per-instance hyperparameter. The candidates are six cheap class-agnostic operators, `mean`, `min`, `max`, `blur`, `segment_mean` and `road`, together with the class-directed `lowneg`. The winner may therefore belong to either family, so `explanation.interpretation` states which reading applies, and `explanation.perturbation["trials"]` reports what each candidate achieved. Passing a list of names restricts the candidates, for instance to the class-agnostic ones alone.
 
 ## The noise region and the recovery of fidelity
 
 Once the informative segments are gone, marginalizing what remains often pushes the response back towards its original state. The MoRF curve then climbs after its minimum, and the tail of the ranking that follows that minimum carries no evidence. The segment is reported by `noise_onset` and `noise_features`, and it also appears in the printed summary. Segments inside it receive no importance weight, since the ranking says nothing about them, and the overlay figures leave them bare.
 
-On images the recovery is the rule rather than the exception, and the demonstration devotes a section to measuring it. The last point of a curve is the response to an image in which every segment has been replaced, and such an image is uninformative only when the model does not read it as a member of the explained class. Whether it does depends on the operator. A image replaced everywhere by one constant, or blurred everywhere, is smooth and bright and outside anything the network was trained on, so its response there is arbitrary rather than low, and on the bundled problem it returns almost to the original confidence. An image assembled from the pixels of other patients, which is what `background` and `nearest_unlike` produce, is a genuine radiograph the network classifies on its own merits, and its curve stays down.
+On images, the recovery is the rule rather than the exception, and the demonstration devotes a section to measuring it. The last point of a curve is the response to an image in which every segment has been replaced, and such an image is uninformative only when the model does not read it as a member of the explained class. Whether it does depends on the operator. An image replaced everywhere by one constant, or blurred everywhere, is smooth and bright and outside anything the network was trained on, so its response there is arbitrary rather than low, and on the bundled problem it returns almost to the original confidence. An image assembled from the pixels of other patients, which is what `background` and `nearest_unlike` produce, is a genuine radiograph the network classifies on its own merits, and its curve stays down.
 
-One practical warning follows. The operators whose curves recover most also tend to produce the highest degradation scores while never changing the predicted class at any step, which shows up as a sparsity rate of one. A score obtained that way rests on the gap between two curves rather than on a decision that was actually overturned, so it has to be read beside the sparsity rate and the noise onset rather than on its own.
+One practical warning follows. The operators whose curves recover most also tend to produce the highest degradation scores while never changing the predicted class at any step, which shows up as a sparsity rate of one. A score obtained that way rests on the gap between two curves rather than on a decision that was actually overturned, so it has to be read alongside the sparsity rate and the noise onset rather than on its own.
 
 ## The search
 
@@ -212,9 +213,9 @@ A fitted model is always required, since the explanation describes that model an
 | PyTorch | `torch.nn.Module`, evaluated under `no_grad` on the device of its parameters |
 | `torchvision`, `timm`, `transformers` | the same PyTorch branch, since every image model of the three is a module |
 
-Keras is tested before PyTorch on purpose. Under the PyTorch backend a Keras model also inherits from `torch.nn.Module`, so the reverse order would drive it through the PyTorch calling convention and bypass its own preprocessing.
+Keras is tested before PyTorch on purpose. Under the PyTorch backend, a Keras model also inherits from `torch.nn.Module`, so the reverse order would drive it through the PyTorch calling convention and bypass its own preprocessing.
 
-Two conventions are resolved once, on a probe batch drawn from the training data, and then held fixed. The output convention states whether the raw output already lies on the probability simplex, and a softmax is applied only when it does not. The channel layout states whether the model expects the channel axis before the two spatial axes, as PyTorch does, or after them, as Keras does. Both are detected by default and both can be stated explicitly when the probe would be ambiguous, which happens when an image has as many channels as it has rows.
+Two conventions are resolved once, on a probe batch drawn from the training data, and then held fixed. The output convention states whether the raw output already lies on the probability simplex, and a softmax is applied only when it does not. The channel layout states whether the model expects the channel axis before the two spatial axes, as PyTorch does, or after them, as Keras does. Both are detected by default and both can be stated explicitly when the probe would be ambiguous, which happens when an image has as many channels as it has rows. Under `"auto"` the layout is the convention of the framework, channels first for PyTorch and channels last for every other model, and no second layout is ever tried, since an estimator that flattens its input accepts either layout and a retry could read the pixels of a color image in the wrong order without any error. A model that departs from its framework states `channels_first`. A scikit-learn estimator is offered the images first and flattened rows when it refuses them, and that choice is fixed once on the probe.
 
 ```python
 SOFIExplainer(torch_module, X_train)                                    # detected
@@ -268,7 +269,7 @@ explainer = SOFIExplainer(
 )
 ```
 
-The following combinations were verified end to end against this package. Pretrained weights change nothing in the plumbing, since the wrapper reads outputs alone.
+The following combinations were verified end-to-end against this package. Pretrained weights change nothing in the plumbing, since the wrapper reads outputs alone.
 
 | Library | Architectures verified |
 | --- | --- |
@@ -330,7 +331,7 @@ Two conventions govern every figure that draws an image.
 
 The first concerns resolution. A classifier receives a small square, cropped and downscaled, because that is what it was trained on. A reader does not, and a partition drawn over a downscaled image hides the detail the explanation is about. Passing the original through `display` draws the partition at the resolution a reader can see, and the label map is carried onto it by nearest neighbour sampling, so no border moves and no segment appears or disappears. An `Experiment` built with `display` supplies it to every figure automatically.
 
-The second concerns what an overlay means. Marginalizing a segment replaces its content, and drawing the replacement would show the mechanism rather than the finding. The segments are therefore painted over the untouched image and outlined, and the color carries no magnitude. By default the segments painted are those whose cumulative marginalization changes the predicted class, which is precisely the claim a sparse explanation makes.
+The second concerns what an overlay means. Marginalizing a segment replaces its content, and drawing the replacement would show the mechanism rather than the finding. The segments are therefore painted over the untouched image and outlined, and the color carries no magnitude. By default, the segments painted are those whose cumulative marginalization changes the predicted class, which is precisely the claim a sparse explanation makes.
 
 Nothing is fixed for a session, so every figure carries its own settings and none of them leaves a trace on the next.
 
@@ -377,9 +378,43 @@ explanation.plot_animation(filename="explanation", formats=("gif", "mp4"))
 
 Building the objective for an image costs two sweeps of the segments, one to marginalize each segment alone, which produces the greedy ordering and the anchors, and one to follow that ordering cumulatively. Every candidate proposed afterwards requires the two curves, so an evaluation costs twice a single curve. A curve issues one batched query, split into chunks of `batch_size` when one is given, and a candidate produced by a swap at positions `i` and `j` with `i` below `j` reuses the first `i` points of the MoRF curve of the incumbent and the first `n - 1 - j` points of its LeRF curve, since the reversed ranking is affected at mirrored positions. Only the affected tails are recomputed, and the result is identical to a full evaluation. Replicas multiply every query by their count.
 
-Segment count drives everything, so it is the first knob to turn when a run is slow. Forty segments on a 96 pixel image explain a small convolutional network in seconds, while two hundred on a base transformer at 224 pixels will not.
+Segment count drives everything, so it is the first knob to turn when a run is slow. Forty segments on a 96-pixel image explain a small convolutional network in seconds, while two hundred on a base transformer at 224 pixels will not.
 
-Every run is reproducible from `random_state`, which controls the operator draws, the swap operator and the restarts. No internal state is modified during a search, so repeated calls on the same image return the same explanation.
+Every run is reproducible from `random_state`, which controls the operator draws, the swap operator and the restarts. No internal state is modified during a search, so repeated calls on the same image return the same explanation. When no seed is given, one is drawn and recorded as `explanation.random_state`, and passing it to `score_ranking` rescores the ranking under the very same substitution, which `Experiment.rankings` does for every method it compares.
+
+## Errors instead of fallbacks
+
+The package never substitutes one behavior for another without being asked. A setting that cannot be honored, an input that cannot be read unambiguously or an operator that has nothing admissible to offer stops the run with an error that names the cause and the remedy. The main cases follow.
+
+| Situation | What happens |
+| --- | --- |
+| An argument the segmentation procedure would not read, such as `n_segment` or a segment count beside a label map | `ValueError` |
+| A soft or multi-valued region of interest, or one given twice | `ValueError` |
+| SLIC leaving a pixel of the region of interest outside every segment | `RuntimeError` |
+| A label map holding non-integer values, or shaped unlike the image | `ValueError` |
+| A training label that is neither a class name nor an integer column position, labels for which the two readings disagree, or a class count that differs from the model | `ValueError` |
+| A model that rejects its framework's channel layout, returns several outputs, returns scores that are not finite, or is declared to return probabilities that are not | `ValueError` |
+| `lowneg` without training labels, without enough images of other classes, or `background` asked for more replicas than eligible images | `ValueError` |
+| A `taper` wider than the smallest segment | `ValueError` |
+| An operator with nothing admissible on the image, such as a constant search in which every flat image is read as the explained class, or a substitution that never moves the response | `InadmissibleOperatorError` |
+| `marginalization="auto"` with no admissible candidate | `InadmissibleOperatorError` listing every trial |
+| `robustness_score` on bare orders whose partitions are unknown | `ValueError`, unless `segmentations` are passed or `shared_partition=True` is declared |
+| An incomplete or non-binary mask tree | `FileNotFoundError` or `ValueError` |
+
+`InadmissibleOperatorError` is a `ValueError`. Under `marginalization="auto"` it marks a candidate as inadmissible in `explanation.perturbation["trials"]`, with its reason, and `Experiment.operators` lists such an operator in its `status` column. Every other error stops the run.
+
+Warnings remain only where they report a property of the data or the model that the package cannot decide on, namely a SLIC count far from the one requested, a substitution that raises the response above the unperturbed one, a tracked class other than the predicted one, and logits detected under `verbose`.
+
+## Running the tests
+
+The suite under `tests` checks every module on a synthetic problem whose answer is known, the bundled data, and each defect corrected in this release. It runs in under a minute.
+
+```bash
+pip install -e . pytest scikit-learn
+python -m pytest tests
+```
+
+The tests of the PyTorch and Keras paths run when those frameworks are installed and are skipped otherwise.
 
 ## Reference of `SOFIExplainer`
 
@@ -387,14 +422,14 @@ Every run is reproducible from `random_state`, which controls the operator draws
 | --- | --- | --- | --- |
 | `model` | required | A fitted classifier of any of the four families, or any object whose output method is named through `output_fn`. | The explainer is agnostic to the model family and only queries its outputs. A model is always required, since the explanation describes it. |
 | `X_train` | required | Array shaped `(n, height, width)` or `(n, height, width, n_channels)`, already preprocessed as the model expects. | Source of the marginalization values. The images explained afterwards never contribute statistics. |
-| `y_train` | `None` | `None` or an array of labels. | Needed by the class directed operators alone, which draw their substitution from the classes other than the one being explained. |
-| `output_fn` | `None` | `None`, the name of a method of the model, or a callable receiving the batch. | Names the method that produces the outputs, for the cases where the detection would pick the wrong one. A callable takes full responsibility for the conversion of the input. |
+| `y_train` | `None` | `None` or an array of labels. | Needed by the class-directed operators, which draw their substitution from the classes other than the one being explained. Each label names a class or gives the integer position of its column, and labels that fit neither reading, or fit both in disagreement, are refused at construction. |
+| `output_fn` | `None` | `None`, the name of a method of the model, or a callable receiving the batch. | Names the method that produces the outputs, for cases where the detection would pick the wrong one. A callable takes full responsibility for the conversion of the input. |
 | `output` | `"auto"` | `"auto"`, `"proba"`, `"logits"`. | Whether the model already returns probabilities. `"auto"` lets a probe batch decide, and a softmax is applied only when the raw output leaves the probability simplex. |
-| `channels_first` | `"auto"` | `"auto"`, `True`, `False`. | Whether the model expects the channel axis before the two spatial axes. `"auto"` tries both orientations on the probe. |
-| `classes` | `None` | `None` or a sequence of labels. | Class labels in the order of the probability columns, used for reporting alone. Read from `classes_` or from `config.id2label` when available. |
+| `channels_first` | `"auto"` | `"auto"`, `True`, `False`. | Whether the model expects the channel axis before the two spatial axes. `"auto"` uses the convention of the framework, channels first for PyTorch and channels last for every other model, with no second attempt. |
+| `classes` | `None` | `None` or a sequence of labels. | Class labels in the order of the probability columns. They name the columns, so their count must match the model. Read from `classes_` or from `config.id2label` when available. |
 | `batch_size` | `None` | `None` or a positive integer. | Largest number of images sent to the model in one call, which bounds the memory of a curve over many segments. |
 | `segmentation` | `"slic"` | Any value of the table above, or a ready `Segmentation`. | Declares which units are ranked. |
-| `segmentation_params` | `None` | Dict of arguments of the procedure. | Holds `n_segments`, `compactness`, `sigma` and `patch_size`. |
+| `segmentation_params` | `None` | Dict of arguments of the procedure. | Holds `n_segments`, `compactness`, `sigma`, `max_num_iter`, `enforce_connectivity`, `convert2lab` and `rescale` for SLIC, or `mask` for a label map. An argument the procedure would not read is refused. |
 | `mask` | `None` | `None` or a boolean array shaped like one image. | Region of interest shared by every image the explainer handles. Segments are grown inside it alone and everything outside stays out of every ranking. |
 | `marginalization` | `"mean"` | Any operator name, a number, a `Perturbation`, `"auto"`, or a sequence of names. | Declares what neutralizing a segment means. A number is read as a constant, and `"auto"` resolves the choice per image. |
 | `surge_tolerance` | `0.5` | Float in the unit interval. | Largest recovery `"auto"` tolerates once every segment is marginalized, as a fraction of the untouched response. |
@@ -434,20 +469,21 @@ Every run is reproducible from `random_state`, which controls the operator draws
 | --- | --- |
 | `ranking`, `order`, `segments` | Segments from the most to the least important, by name, by position and as objects |
 | `top(k)` | First `k` segments of the ranking |
-| `morf_scores`, `lerf_scores` | Reported curves of the ranking and of its reverse, inside the unit interval |
-| `morf_scores_raw`, `lerf_scores_raw` | The same curves on the raw response of the model |
-| `ds` | Degradation score, namely the area between the reported curves |
+| `morf_scores`, `lerf_scores` | Curves of the ranking and of its reverse, on the raw response of the model |
+| `morf_scores_raw`, `lerf_scores_raw` | The same curves, kept under this name for code written against earlier releases |
+| `ds` | Degradation score, namely the area between the two curves |
 | `ds_raw` | The integral on the raw scale, which is the quantity the search maximizes |
-| `anchor_high`, `anchor_low` | Responses placed at one and at zero when a curve is reported |
+| `anchor_high`, `anchor_low` | Responses `Objective.normalize` places at one and at zero |
 | `raw_baseline` | Probability of the explained class before any perturbation |
 | `scores` | Alias of `morf_scores` |
 | `auc_morf`, `auc_lerf` | Mean height of each reported curve |
 | `drops` | Degradation attributable to each step of the MoRF curve |
 | `sparsity_point`, `sparsity_rate`, `sparsity_probability` | Where the MoRF order changes the predicted class, and how confident the model was there |
 | `lerf_sparsity_point`, `lerf_sparsity_rate` | Where the reversed order changes it, which should be far later |
-| `importances` | Rank based importance in the unit interval, with the noise region excluded |
+| `importances` | Rank-based importance in the unit interval, with the noise region excluded |
 | `noise_onset`, `noise_features` | Start of the segment where fidelity recovers, and the segments it holds |
 | `interpretation`, `class_directed` | What this ranking means, given the operator that produced it |
+| `random_state` | Seed the operator was fitted with, which `score_ranking` accepts to rescore a ranking under the same substitution |
 | `modularity_gap` | Departure from the assumption of Theorem 3 |
 | `instance`, `states` | The image, and the image along the cumulative marginalization, always carried |
 | `statistics` | Every figure of the run gathered in one dictionary |
@@ -484,7 +520,7 @@ study.segment_counts(image, [10, 40, 80], compactness=0.2,      # the setting he
 | `batch(X, y, masks)` | Explains a collection and reports one row per image |
 | `segment_counts(x, counts)` | Varies how many segments the image is divided into, reporting the share of the image the explanation names |
 | `compactness(x, values)` | Varies how closely the segments follow the content |
-| `operators(x, names)` | Varies what neutralizing a segment means, reporting the family of each operator |
+| `operators(x, names)` | Varies what neutralizing a segment means, reporting the family of each operator and, in a `status` column, any operator with nothing admissible to offer on the image |
 | `rankings(x, saliency, orders)` | Compares SOFI against occlusion, a random order and any ranking or saliency map supplied |
 | `segmentation_grid(x, counts)` | Draws the image under several partitions as one panel |
 
@@ -500,25 +536,15 @@ The two packages are deliberately parallel. Module layout, parameter names, the 
 | A segment is a channel and an interval, with `start`, `end` and `channel` | A segment is a set of pixels spanning every channel, with `area`, `bbox` and `centroid` |
 | Change point detection, uniform binning, manual breakpoints | SLIC, or an arbitrary label map |
 | Every stretch of the series is part of the signal | A region of interest confines the ranking, through `mask` |
-| Fourteen operators, including `"linear"` | Fifteen operators, with `"blur"` and `"inpaint"` in its place |
+| Fourteen operators, including `"linear"` | Eighteen operators, with `"blur"` and `"inpaint"` in its place |
 
 ## Data
 
-The bundled sample under `sofiimg/datasets/pneumonia` holds 3,166 images from the paediatric chest X-ray collection of Guangzhou Women and Children's Medical Center, drawn from a public mirror released under a CC0 waiver and converted to 224 pixel grayscale JPEG, balanced between normal and pneumonia and split 2,532 for training and 634 for testing. The lung masks under `sofiimg/datasets/pneumonia_masks` are the human-drawn polygons that v7 Labs released for the same images as part of its COVID-19 X-ray dataset, rasterized to the same resolution. Both are included so that the demonstration runs offline and neither carries a clinical warranty of any kind.
+The bundled sample under `sofiimg/datasets/pneumonia` holds 3,166 images from the paediatric chest X-ray collection of Guangzhou Women and Children's Medical Center, drawn from a public mirror released under a CC0 waiver and converted to 224-pixel grayscale JPEG, balanced between normal and pneumonia and split into 2,532 for training and 634 for testing. The lung masks under `sofiimg/datasets/pneumonia_masks` are the human-drawn polygons that v7 Labs released for the same images as part of its COVID-19 X-ray dataset, rasterized to the same resolution. Both are included so that the demonstration runs offline and neither carries a clinical warranty of any kind.
 
 ## Citation
 
 ```bibtex
-@article{grau2026sofits,
-  title   = {Sparseness-Optimized Feature Importance for Time Series Classification},
-  author  = {Grau, Isel and N{\'a}poles, Gonzalo and Jastrzebska, Agnieszka and Salgueiro, Yamisleydi},
-  journal = {IEEE Access},
-  volume  = {14},
-  pages   = {29874--29893},
-  year    = {2026},
-  doi     = {10.1109/ACCESS.2026.3667092}
-}
-
 @inproceedings{grau2024sofi,
   title     = {Sparseness-Optimized Feature Importance},
   author    = {Grau, Isel and N{\'a}poles, Gonzalo},

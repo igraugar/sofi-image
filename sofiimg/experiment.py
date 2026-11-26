@@ -20,7 +20,7 @@ from typing import Dict, Mapping, Optional, Sequence
 import numpy as np
 
 from .baselines import feature_occlusion, random_ranking, ranking_from_scores, segment_scores
-from .perturbation import make_perturbation
+from .perturbation import InadmissibleOperatorError, make_perturbation
 from .plotting import plot_explanation, plot_segmentation_grid
 
 __all__ = ["Experiment"]
@@ -29,7 +29,7 @@ _PALETTE = ("#3b6fb6", "#8e6fb6", "#b6763b", "#4f9e6a", "#b64f4f", "#1f9e9e")
 
 
 def _settings(**values):
-    """Keep the arguments that were given, so the rest fall back to the explainer."""
+    """Keep the arguments that were given, so the others keep the settings of the explainer."""
     return {name: value for name, value in values.items() if value is not None}
 
 
@@ -64,11 +64,7 @@ class Experiment:
 
     # ------------------------------------------------------------ selection
     def _codes(self, values) -> np.ndarray:
-        names = getattr(self.explainer.wrapper, "classes", None)
-        if names is None:
-            return np.asarray(values, dtype=int)
-        lookup = {str(name): index for index, name in enumerate(names)}
-        return np.array([lookup.get(str(v), -1) for v in np.asarray(values)], dtype=int)
+        return self.explainer.wrapper.label_positions(values)
 
     def reliable_instances(self, X, y, return_mask: bool = False):
         """Positions of the images the model classifies correctly.
@@ -326,32 +322,49 @@ class Experiment:
         Returns
         -------
         DataFrame
-            One row per operator, ordered as they were given.
+            One row per operator, ordered as they were given. The ``status``
+            column reads ``ok``, or names the reason an operator had nothing
+            admissible to offer on this image, in which case its figures are
+            left empty.
         """
         from .perturbation import CLASS_AGNOSTIC, CLASS_DIRECTED
 
         instance = np.asarray(x, dtype=float)
         if names is None:
             names = list(CLASS_AGNOSTIC) + list(CLASS_DIRECTED)
-        partition = segmentation or self.explainer.segment(
-            instance, mask=mask
-        )
-        results = {
-            name: self.explainer.explain(
-                instance,
-                segmentation=partition,
-                marginalization=(
-                    make_perturbation(name, **marginalization_params)
-                    if marginalization_params
-                    else name
-                ),
-            )
-            for name in names
-        }
+        # a given partition is still confined to the region of interest, which
+        # segment does whichever of the two arguments is given
+        partition = self.explainer.segment(instance, segmentation=segmentation, mask=mask)
+        results, inadmissible = {}, {}
+        for name in names:
+            try:
+                results[name] = self.explainer.explain(
+                    instance,
+                    segmentation=partition,
+                    marginalization=(
+                        make_perturbation(name, **marginalization_params)
+                        if marginalization_params
+                        else name
+                    ),
+                )
+            except InadmissibleOperatorError as error:
+                # an operator with nothing admissible to offer on this image is
+                # a finding, so it is listed with its reason rather than dropped
+                inadmissible[name] = str(error)
         frame = self._report(
             results, plot, lambda name: f"Marginalization with {name}",
             display=display, **kwargs
         )
+        frame["status"] = "ok"
+        if inadmissible:
+            import pandas as pd
+
+            extra = pd.DataFrame(
+                [{"setting": name, "status": f"inadmissible, {reason}"}
+                 for name, reason in inadmissible.items()]
+            )
+            frame = pd.concat([frame, extra], ignore_index=True)
+            frame = frame.set_index("setting").loc[list(names)].reset_index()
         directed = set(CLASS_DIRECTED)
         frame.insert(
             1, "family",
@@ -391,14 +404,20 @@ class Experiment:
             One row per method, ordered by degradation score.
         """
         instance = np.asarray(x, dtype=float)
-        partition = segmentation or self.explainer.segment(
-            instance, mask=mask
-        )
+        # a given partition is still confined to the region of interest, which
+        # segment does whichever of the two arguments is given
+        partition = self.explainer.segment(instance, segmentation=segmentation, mask=mask)
         instance = instance
 
-        found = {"SOFI": self.explainer.explain(instance, segmentation=partition).order}
+        # the SOFI ranking was optimized under the substitution its seed fixes,
+        # so occlusion and every ranking are scored under that same seed. Left
+        # unset, operators that draw at random would substitute different values
+        # when the ranking is rescored than when it was found
+        sofi = self.explainer.explain(instance, segmentation=partition)
+        seed = sofi.random_state
+        found = {"SOFI": sofi.order}
         found["Occlusion"] = ranking_from_scores(
-            feature_occlusion(self.explainer, instance, partition)
+            feature_occlusion(self.explainer, instance, partition, random_state=seed)
         )
         for name, values in (saliency or {}).items():
             found[name] = ranking_from_scores(segment_scores(values, partition))
@@ -409,7 +428,9 @@ class Experiment:
         )
 
         results = {
-            name: self.explainer.score_ranking(instance, order, segmentation=partition)
+            name: self.explainer.score_ranking(
+                instance, order, segmentation=partition, random_state=seed
+            )
             for name, order in found.items()
         }
         frame = self._report(

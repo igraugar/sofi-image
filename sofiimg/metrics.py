@@ -15,7 +15,7 @@ informative alongside the others and misleading on its own.
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -126,25 +126,76 @@ def robustness_score(
     X: np.ndarray,
     p: float = 0.8,
     standardize: bool = True,
+    segmentations: Optional[Sequence] = None,
+    shared_partition: bool = False,
 ) -> float:
     """Average agreement between the ranking of an instance and that of its neighbor.
 
+    The agreement compares segment positions, so it means something only when
+    position ``k`` names the same pixels in an image and in its neighbor. That
+    holds for a partition shared by every image and fails for partitions
+    computed image by image, such as SLIC run on each of them. The partitions
+    are therefore checked whenever they are known. When the rankings are bare
+    orders and no segmentation is given, the caller must declare the partition
+    shared through ``shared_partition``, and otherwise the call is refused.
+
     Parameters
     ----------
-    rankings : sequence of sequence
-        One ranking per image, aligned with the rows of ``X``.
+    rankings : sequence
+        One ranking per image, aligned with the rows of ``X``. Each entry is an
+        order of segment positions or a ``SOFIExplanation``, whose partition is
+        then read from it.
     X : ndarray
         The images the rankings belong to.
     p : float, default=0.8
         Persistence handed to :func:`rank_biased_overlap`.
     standardize : bool, default=True
         Whether the raw images are standardized before the neighbor search.
+    segmentations : sequence of Segmentation, optional
+        The partition of every image, aligned with the rows of ``X``. It is not
+        needed when the rankings are explanations.
+    shared_partition : bool, default=False
+        Declaration that bare orders refer to one partition shared by every
+        image, such as one expert label map. It is required when the rankings
+        are bare orders and no segmentation is given, and it is refused
+        otherwise, since the partitions are then checked directly.
 
     Returns
     -------
     float
         Mean similarity over the images, in the unit interval.
     """
+    rankings = list(rankings)
+    explanations = all(
+        hasattr(item, "order") and hasattr(item, "segmentation") for item in rankings
+    )
+    if explanations and rankings:
+        if segmentations is None:
+            segmentations = [item.segmentation for item in rankings]
+        rankings = [list(item.order) for item in rankings]
+    if segmentations is not None:
+        if len(segmentations) != len(rankings):
+            raise ValueError("One segmentation per ranking is required.")
+        maps = [np.asarray(getattr(seg, "mask", seg)) for seg in segmentations]
+        if any(m.shape != maps[0].shape or not np.array_equal(m, maps[0]) for m in maps[1:]):
+            raise ValueError(
+                "The rankings refer to different partitions, so segment position "
+                "k names different pixels in different images and their overlap "
+                "carries no meaning. Robustness needs one partition shared by "
+                "every image."
+            )
+        if shared_partition:
+            raise ValueError(
+                "shared_partition is a declaration for bare orders, and the "
+                "partitions are known here and were checked directly. Leave it out."
+            )
+    elif not shared_partition:
+        raise ValueError(
+            "The partitions behind the rankings are unknown, so robustness_score "
+            "cannot verify that a segment position names the same pixels in every "
+            "image. Pass the explanations themselves, or segmentations, or declare "
+            "shared_partition=True when one partition serves every image."
+        )
     if len(rankings) != len(X):
         raise ValueError("One ranking per image is required.")
     if len(X) < 2:

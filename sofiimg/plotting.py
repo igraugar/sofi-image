@@ -85,14 +85,11 @@ def _theme(font_scale: float = 1.1, style: str = "whitegrid"):
     """
     import matplotlib as mpl
 
-    settings = {}
-    try:
-        import seaborn as sns
+    import seaborn as sns
 
-        settings.update(sns.axes_style(style))
-        settings.update(sns.plotting_context("notebook", font_scale=font_scale))
-    except ImportError:  # pragma: no cover - seaborn is optional
-        settings["font.size"] = 10.0 * font_scale
+    settings = {}
+    settings.update(sns.axes_style(style))
+    settings.update(sns.plotting_context("notebook", font_scale=font_scale))
     return mpl.rc_context(settings)
 
 
@@ -243,8 +240,13 @@ def _as_display(image, reference=None) -> np.ndarray:
     array = np.asarray(image, dtype=float)
     if array.ndim == 3 and array.shape[-1] == 1:
         array = array[..., 0]
-    if array.ndim == 3 and array.shape[-1] > 3:
-        array = array[..., :3]
+    if array.ndim == 3 and array.shape[-1] != 3:
+        # an image with two channels, or more than three, has no faithful
+        # rendering, and drawing three of its channels would misrepresent it
+        raise ValueError(
+            f"An image with {array.shape[-1]} channels cannot be drawn directly. "
+            "Pass display, a grayscale or RGB rendering of it, to the figure."
+        )
     source = array if reference is None else np.asarray(reference, dtype=float)
     low, high = float(np.min(source)), float(np.max(source))
     if high <= low:

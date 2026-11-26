@@ -124,6 +124,10 @@ class SOFIExplanation:
     noise_tolerance : float
         Fraction of the range of the curve a recovery must exceed before the
         tail is declared uninformative.
+    random_state : int, optional
+        Seed the operator was fitted with. Passing it to ``score_ranking``
+        rescores a ranking under the very same substitution, which matters for
+        the operators that draw at random.
     """
 
     segmentation: Segmentation
@@ -155,6 +159,7 @@ class SOFIExplanation:
     n_model_calls: int = 0
     runtime: float = 0.0
     noise_tolerance: float = 0.05
+    random_state: Optional[int] = None
 
     # ------------------------------------------------------------- accessors
     @property
@@ -361,6 +366,7 @@ class SOFIExplanation:
             "n_evaluations": self.n_evaluations,
             "n_model_calls": self.n_model_calls,
             "runtime": self.runtime,
+            "random_state": self.random_state,
         }
 
     def summary(self, top_k: Optional[int] = None) -> str:
@@ -509,21 +515,31 @@ class SOFIExplanation:
         Returns
         -------
         IPython.display.Image
-            The animation, which renders in the cell that produced it. The path
-            is returned instead when IPython is absent.
+            The GIF, which renders in the cell that produced it. Outside a
+            notebook, :func:`~sofiimg.animation.animate_marginalization` writes
+            the same files and returns their paths.
         """
+        try:
+            from IPython.display import Image
+        except ImportError as error:
+            raise ImportError(
+                "plot_animation displays the animation in a notebook and needs "
+                "IPython. Outside a notebook, call "
+                "sofiimg.animation.animate_marginalization, which writes the "
+                "files and returns their paths."
+            ) from error
         from .animation import animate_marginalization
 
+        formats = kwargs.get("formats")
+        if formats is not None and "gif" not in formats:
+            raise ValueError(
+                "plot_animation displays the GIF, so formats must include 'gif'."
+            )
         paths = animate_marginalization(
             self, filename=filename, **self._with_display(kwargs)
         )
-        gif = next((p for p in paths if p.endswith(".gif")), paths[0])
-        try:
-            from IPython.display import Image
-
-            return Image(filename=gif)
-        except ImportError:  # pragma: no cover - outside a notebook
-            return gif
+        gif = next(p for p in paths if p.endswith(".gif"))
+        return Image(filename=gif)
 
     def _with_display(self, kwargs):
         """Supply the original image when the explanation carries one."""
@@ -593,12 +609,19 @@ def aggregate_explanations(explanations: Sequence[SOFIExplanation]):
 
     if len(explanations) == 0:
         raise ValueError("At least one explanation is required.")
-    widths = {explanation.n_segments for explanation in explanations}
-    if len(widths) > 1:
+    # the same count of segments says nothing about whether the segments are
+    # the same, so the label maps themselves are compared
+    reference = explanations[0].segmentation.mask
+    shared = all(
+        explanation.segmentation.mask.shape == reference.shape
+        and np.array_equal(explanation.segmentation.mask, reference)
+        for explanation in explanations[1:]
+    )
+    if not shared:
         raise ValueError(
             "The explanations do not share a segmentation, so their segments "
             "cannot be pooled. Aggregation needs a segmentation shared by every "
-            "image, such as a patch grid or an expert label map."
+            "image, such as one expert label map applied to every image."
         )
 
     n_segments = explanations[0].n_segments

@@ -41,6 +41,7 @@ import numpy as np
 from .segmentation import Segment
 
 __all__ = [
+    "InadmissibleOperatorError",
     "PerturbationContext",
     "Perturbation",
     "ConstantPerturbation",
@@ -51,6 +52,7 @@ __all__ = [
     "InpaintPerturbation",
     "BackgroundPerturbation",
     "LineSearchPerturbation",
+    "StableConstantPerturbation",
     "RoadPerturbation",
     "LowNegPerturbation",
     "OppositeClassMeanPerturbation",
@@ -61,6 +63,17 @@ __all__ = [
     "CLASS_DIRECTED",
     "DEFAULT_CANDIDATES",
 ]
+
+
+class InadmissibleOperatorError(ValueError):
+    """An operator cannot fulfil its purpose on this image.
+
+    Raised when an operator is configured correctly but the image and the model
+    leave it nothing admissible to do, such as a constant search in which every
+    flat image is read as the explained class, or a substitution that never
+    moves the response. ``marginalization="auto"`` records such a candidate as
+    inadmissible, with the reason, while every other error stops the run.
+    """
 
 
 @dataclass
@@ -246,8 +259,8 @@ class Perturbation:
         """
         raise NotImplementedError
 
-    def warn_if_taper_is_idle(self, segmentation) -> None:
-        """Say so when the blending band is wider than the segments it applies to.
+    def check_taper(self, segmentation) -> None:
+        """Refuse a blending band wider than the segments it applies to.
 
         The band is measured inwards from the border of a segment, so it needs a
         segment whose interior is deeper than the band itself. Announcing the
@@ -264,12 +277,12 @@ class Perturbation:
         smallest = int(min(segment.area for segment in segmentation))
         radius = 0.5 * np.sqrt(smallest)
         if radius <= self.taper:
-            warnings.warn(
+            raise ValueError(
                 f"taper={self.taper} spans a band wider than the smallest segment "
                 f"of the partition, which holds {smallest} pixels. Those segments "
-                "are blended over their whole extent, so they are never fully "
-                "neutralized and their degradation is understated.",
-                stacklevel=3,
+                "would be blended over their whole extent and never fully "
+                "neutralized, so their degradation would be understated. Lower "
+                "taper or use fewer, larger segments."
             )
 
     def _taper_weights(self, segment: Segment) -> np.ndarray:
@@ -386,9 +399,13 @@ class ConstantPerturbation(Perturbation):
                     "'mean', 'min', 'max', 'median', 'zero', or pass a number."
                 )
             values = np.asarray(stats[key], dtype=float).reshape(-1)
-            if values.size < n_channels:
-                values = np.resize(values, n_channels)
-            self.values_ = values[:n_channels]
+            if values.size != n_channels:
+                raise ValueError(
+                    f"The training data holds {values.size} channels and the "
+                    f"image {n_channels}. Both must agree, since every channel "
+                    "is replaced with a statistic of its own."
+                )
+            self.values_ = values
         self.value_ = float(np.mean(self.values_))
 
     def replacement(self, segment: Segment, replica: int = 0) -> np.ndarray:
@@ -739,10 +756,14 @@ class BackgroundPerturbation(Perturbation):
                     "so no background outside it exists."
                 )
             data = data[keep]
-        size = min(self.n_replicas, len(data))
-        positions = context.rng.choice(len(data), size=size, replace=False)
+        if self.n_replicas > len(data):
+            raise ValueError(
+                f"The '{self.name}' operator was asked for {self.n_replicas} "
+                f"replicas, and only {len(data)} training images are eligible. "
+                "Lower n_replicas, since each replica needs its own image."
+            )
+        positions = context.rng.choice(len(data), size=self.n_replicas, replace=False)
         self.pool_ = data[np.sort(positions)]
-        self.n_replicas = size
 
     def replacement(self, segment: Segment, replica: int = 0) -> np.ndarray:
         """The matching pixels of one training image.
@@ -792,8 +813,8 @@ class LineSearchPerturbation(Perturbation):
     is not assigned the explained class at all. The substitution is then known
     in advance to carry no evidence for that class, which is the strongest
     guarantee a constant can offer. When no such constant exists, the operator
-    says so and falls back to the plain minimizer, and the fact that the model
-    reads a uniform field as the explained class is itself worth knowing.
+    raises an error rather than settling for a constant the model reads as the
+    explained class.
 
     Parameters
     ----------
@@ -827,7 +848,6 @@ class LineSearchPerturbation(Perturbation):
         stats = context.statistics
         instance = np.asarray(context.instance, dtype=float)
         wrapper, label = context.wrapper, int(context.label)
-        self.fallback_ = False
 
         def probe(value: float):
             candidate = np.full_like(instance, float(value))
@@ -863,14 +883,15 @@ class LineSearchPerturbation(Perturbation):
         scored = [(value,) + probe(value) for value in candidates]
 
         if self.admissible:
-            outside = [item for item in scored if item[2] != label]
-            if outside:
-                best = min(outside, key=lambda item: item[1])
-                self.value_ = float(best[0])
-                self.escaped_ = True
-                self.probability_ = float(best[1])
-                return
-            self.fallback_ = True
+            scored = [item for item in scored if item[2] != label]
+            if not scored:
+                raise InadmissibleOperatorError(
+                    "No constant examined by the search leaves the explained "
+                    "class, so admissible_line_search has no admissible constant "
+                    "to offer. The model reads every flat image as the explained "
+                    "class, and an operator built from real images, such as "
+                    "lowneg, is the alternative."
+                )
 
         best = min(scored, key=lambda item: item[1])
         self.value_ = float(best[0])
@@ -900,12 +921,118 @@ class LineSearchPerturbation(Perturbation):
             if self.escaped_
             else "stays inside the explained class"
         )
-        note = ", no admissible constant existed" if self.fallback_ else ""
+        note = ""
         return (
             f"constant {self.value_:.4f} from the golden section search, which "
             f"{verdict} at probability {self.probability_:.3f}{note}"
         )
 
+
+
+class StableConstantPerturbation(Perturbation):
+    """Constant chosen on the terminal criterion alone.
+
+    A grid of constants spanning the training range of every channel is
+    assembled, the fully marginalized image is built for each of them, and the
+    constant whose terminal image the model reads least as the explained class
+    is kept. The whole choice costs one batched query of ``n_candidates``
+    images per explained image, independent of the segment count. The operator
+    targets the surge, namely a fully marginalized image that the model still
+    reads with confidence, and it raises an error when no constant of the grid
+    leaves the explained class at the terminal state.
+
+    Parameters
+    ----------
+    n_candidates : int, default=12
+        Number of constants on the grid, from the training minimum to the
+        training maximum of every channel.
+    taper : int, default=0
+        Width in pixels of the blending band along the border of a segment.
+    """
+
+    name = "stable_constant"
+    class_directed = True
+    interpretation = _DIRECTED_READING
+
+    def __init__(self, n_candidates: int = 12, taper: int = 0):
+        super().__init__(n_replicas=1, taper=taper)
+        if int(n_candidates) < 2:
+            raise ValueError("n_candidates must be at least two.")
+        self.n_candidates = int(n_candidates)
+
+    def _fit(self, context: PerturbationContext) -> None:
+        stats = context.channel_statistics
+        instance = np.asarray(context.instance, dtype=float)
+        n_channels = instance.shape[-1]
+        low = np.asarray(stats["min"], dtype=float).reshape(-1)
+        high = np.asarray(stats["max"], dtype=float).reshape(-1)
+        if low.size != n_channels:
+            raise ValueError(
+                f"The training data holds {low.size} channels and the image "
+                f"{n_channels}. Both must agree."
+            )
+        steps = np.linspace(0.0, 1.0, self.n_candidates)[:, None]
+        grid = low[None, :] + steps * (high - low)[None, :]
+
+        segmentation = context.segmentation
+        terminals = []
+        for values in grid:
+            self.values_ = values
+            work = instance.copy()
+            if segmentation is None:
+                work[...] = values
+            else:
+                for segment in segmentation:
+                    self.apply(work, segment)
+            terminals.append(work)
+        probabilities = context.wrapper.predict_proba(np.stack(terminals))
+        label = int(context.label)
+        scores = probabilities[:, label]
+        best = int(np.argmin(scores))
+
+        self.grid_ = grid
+        self.terminal_scores_ = scores
+        self.values_ = grid[best]
+        self.value_ = float(np.mean(self.values_))
+        self.terminal_score_ = float(scores[best])
+        self.escaped_ = bool(np.argmax(probabilities[best]) != label)
+        if not self.escaped_:
+            raise InadmissibleOperatorError(
+                "No constant of the grid avoids the surge. Every fully "
+                "marginalized image is still assigned the explained class, the "
+                f"lowest terminal probability being {self.terminal_score_:.3f}. "
+                "A constant cannot remove the evidence the model reads in a flat "
+                "field, so an operator built from real images, such as lowneg, "
+                "is the alternative."
+            )
+
+    def replacement(self, segment: Segment, replica: int = 0) -> np.ndarray:
+        """The constant retained on the terminal criterion, one value per channel.
+
+        Parameters
+        ----------
+        segment : Segment
+            The segment being neutralized.
+        replica : int, default=0
+            Which of the independent substitutions is wanted.
+
+        Returns
+        -------
+        ndarray
+            One value per channel, broadcast over the pixels of the segment.
+        """
+        return self.values_
+
+    def describe(self) -> str:
+        verdict = (
+            "leaves the explained class"
+            if self.escaped_
+            else "stays inside the explained class"
+        )
+        return (
+            f"constant at {self.value_:.4f} chosen on the terminal image, which "
+            f"{verdict} with probability {self.terminal_score_:.3f}"
+        )
 
 
 class RoadPerturbation(Perturbation):
@@ -951,11 +1078,13 @@ class RoadPerturbation(Perturbation):
         super().__init__(n_replicas=n_replicas, taper=taper)
         self.noise = float(noise)
         self.cache_: Dict[int, np.ndarray] = {}
+        self.noise_: Dict[tuple, np.ndarray] = {}
 
     def _fit(self, context: PerturbationContext) -> None:
         self.instance_ = np.asarray(context.instance, dtype=float)
         self.spread_ = float(np.std(context.require_training(self.name)))
         self.cache_ = {}
+        self.noise_: Dict[tuple, np.ndarray] = {}
         self._rng = context.rng
 
     def replacement(self, segment: Segment, replica: int = 0) -> np.ndarray:
@@ -977,9 +1106,17 @@ class RoadPerturbation(Perturbation):
             self.cache_[segment.index] = self._impute(segment)
         values = self.cache_[segment.index]
         if self.noise > 0:
-            values = values + self._rng.normal(
-                0.0, self.noise * self.spread_, size=values.shape
-            )
+            # the noise is drawn once per segment and replica and then reused, as
+            # the noise operator does, so that a ranking evaluated twice receives
+            # the same score and competing rankings meet identical conditions.
+            # A fresh draw on every call made the objective random, which let the
+            # search keep rankings that had merely drawn favorable noise
+            key = (segment.index, replica)
+            if key not in self.noise_:
+                self.noise_[key] = self._rng.normal(
+                    0.0, self.noise * self.spread_, size=values.shape
+                )
+            values = values + self.noise_[key]
         return values
 
     def _impute(self, segment: Segment) -> np.ndarray:
@@ -1063,7 +1200,9 @@ class LowNegPerturbation(Perturbation):
     never seen and may score arbitrarily, whereas the terminal state of this
     operator is the reference itself, whose score is known in advance to be low.
     The operator assumes the images are registered, which radiographs of one
-    protocol are and photographs of arbitrary scenes are not.
+    protocol are and photographs of arbitrary scenes are not. It needs the
+    training labels, since the reference must belong to another class, unless
+    an explicit reference is given.
 
     Parameters
     ----------
@@ -1096,6 +1235,10 @@ class LowNegPerturbation(Perturbation):
         taper: int = 0,
     ):
         super().__init__(n_replicas=n_replicas, taper=taper)
+        if int(pool_size) < 1:
+            raise ValueError("pool_size must be a positive integer.")
+        if int(max_candidates) < int(pool_size):
+            raise ValueError("max_candidates cannot be smaller than pool_size.")
         self.pool_size = int(pool_size)
         self.max_candidates = int(max_candidates)
         self.reference = reference
@@ -1120,22 +1263,39 @@ class LowNegPerturbation(Perturbation):
             return
 
         data = context.require_training(self.name)
-        if len(data) > self.max_candidates:
-            positions = context.rng.choice(len(data), size=self.max_candidates, replace=False)
-            data = data[np.sort(positions)]
+        labels = context.require_labels(self.name)
+        if len(labels) != len(data):
+            raise ValueError(
+                f"The '{self.name}' operator received {len(labels)} labels for "
+                f"{len(data)} training images, so it cannot exclude the explained "
+                "class."
+            )
 
-        # the labels are consulted when they exist, so that the reference comes
-        # from another class rather than merely from a low scoring image of the
-        # explained one, and the operator still works without them
-        if context.y_train is not None:
-            codes = _as_positions(np.asarray(context.y_train), context)
-            if len(codes) == len(context.X_train):
-                keep = codes[: len(data)] != int(context.label) if len(data) == len(codes) else None
-                if keep is not None and keep.any():
-                    data = data[keep]
+        # the reference must come from another class, not merely from a low
+        # scoring image of the explained one. The filter runs on the full
+        # training set, before the subsample, so that the positions of the
+        # labels and of the images always agree
+        codes = _as_positions(np.asarray(labels), context)
+        indices = np.flatnonzero(codes != int(context.label))
+        if indices.size == 0:
+            raise ValueError(
+                f"Every training image belongs to the explained class, so the "
+                f"'{self.name}' operator has no reference from another class."
+            )
+        if indices.size < self.pool_size:
+            raise ValueError(
+                f"Only {indices.size} training images lie outside the explained "
+                f"class, fewer than pool_size={self.pool_size}. Lower pool_size."
+            )
+
+        if len(indices) > self.max_candidates:
+            indices = np.sort(
+                context.rng.choice(indices, size=self.max_candidates, replace=False)
+            )
+        data = data[indices]
 
         scores = context.wrapper.predict_proba(data)[:, int(context.label)]
-        pool = np.argsort(scores)[: max(1, min(self.pool_size, len(scores)))]
+        pool = np.argsort(scores)[: self.pool_size]
         chosen = int(context.rng.choice(pool))
         self.template_ = data[chosen]
         self.score_ = float(scores[chosen])
@@ -1273,18 +1433,14 @@ class NearestUnlikeNeighborPerturbation(Perturbation):
 
 
 def _as_positions(labels: np.ndarray, context: PerturbationContext) -> np.ndarray:
-    """Map training labels onto probability column positions."""
-    classes = getattr(context.wrapper, "classes", None)
-    if classes is not None:
-        lookup = {str(value): position for position, value in enumerate(classes)}
-        mapped = [lookup.get(str(value)) for value in labels]
-        if all(item is not None for item in mapped):
-            return np.array(mapped, dtype=int)
-    try:
-        return labels.astype(int)
-    except (TypeError, ValueError):
-        _, codes = np.unique(labels, return_inverse=True)
-        return codes
+    """Map training labels onto probability column positions.
+
+    The classes of the wrapper name the columns of the probability matrix, so
+    every label must be one of them. A label outside that list cannot be placed
+    on a column, and guessing a column would silently direct an operator
+    toward the wrong class, so it is an error.
+    """
+    return context.wrapper.label_positions(labels)
 
 
 # ------------------------------------------------------------------ registry
@@ -1302,6 +1458,7 @@ PERTURBATIONS = {
     "background": BackgroundPerturbation,
     "road": RoadPerturbation,
     "lowneg": LowNegPerturbation,
+    "stable_constant": StableConstantPerturbation,
     "line_search": LineSearchPerturbation,
     "admissible_line_search": lambda **kw: LineSearchPerturbation(admissible=True, **kw),
     "opposite_mean": OppositeClassMeanPerturbation,
@@ -1324,6 +1481,7 @@ CLASS_AGNOSTIC = (
 )
 
 CLASS_DIRECTED = (
+    "stable_constant",
     "lowneg",
     "line_search",
     "admissible_line_search",

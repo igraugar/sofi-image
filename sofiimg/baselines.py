@@ -112,6 +112,7 @@ def feature_occlusion(
     segmentation: Optional[Segmentation] = None,
     marginalization=None,
     label: Optional[int] = None,
+    random_state=None,
 ) -> np.ndarray:
     """Relevance of every segment under feature occlusion.
 
@@ -135,6 +136,10 @@ def feature_occlusion(
     label : int, optional
         Class whose probability is tracked. The predicted class is used by
         default.
+    random_state : int or Generator, optional
+        Seed of the draws the operator makes, so that occlusion meets the same
+        substitution as the ranking it is compared with. The seed of the
+        explainer is used when it is omitted.
 
     Returns
     -------
@@ -150,7 +155,8 @@ def feature_occlusion(
         explainer.segment(instance) if segmentation is None else segmentation
     )
     objective, _ = explainer.build_objective(
-        instance, segmentation, marginalization=marginalization, label=label
+        instance, segmentation, marginalization=marginalization, label=label,
+        random_state=random_state,
     )
     return objective.single_segment_drops()
 
@@ -187,8 +193,10 @@ def compare_rankings(explainer, instance, rankings: dict, **kwargs):
         Maps a method name onto an order of segment positions.
     **kwargs : dict
         Further arguments of ``score_ranking``, such as ``segmentation``,
-        ``marginalization`` or ``label``, applied to every ranking so that they
-        all meet the same protocol.
+        ``marginalization``, ``label``, ``mask`` or ``random_state``, applied to
+        every ranking so that they all meet the same protocol. When one of the
+        rankings comes from SOFI and the operator draws at random, pass the
+        ``random_state`` recorded on that explanation.
 
     Returns
     -------
@@ -198,7 +206,16 @@ def compare_rankings(explainer, instance, rankings: dict, **kwargs):
     """
     import pandas as pd
 
-    segmentation = kwargs.pop("segmentation", None) or explainer.segment(instance)
+    segmentation = kwargs.pop("segmentation", None)
+    if segmentation is None:
+        segmentation = explainer.segment(instance, mask=kwargs.get("mask"))
+    # every ranking is scored under one concrete seed, so that operators that
+    # draw at random substitute the same values for every method
+    from .explainer import _resolve_seed
+
+    kwargs["random_state"] = _resolve_seed(
+        kwargs.get("random_state", explainer.random_state)
+    )
     rows = []
     for name, order in rankings.items():
         scored = explainer.score_ranking(

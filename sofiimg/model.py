@@ -27,8 +27,8 @@ Two conventions are resolved once, on a probe batch drawn from the training
 data, and then held fixed. The output convention states whether the model emits
 probabilities or logits, and the channel layout states whether it expects the
 channel axis before the two spatial axes, as PyTorch does, or after them, as
-Keras does. Both are detected by default and both can be stated explicitly when
-the probe is ambiguous.
+Keras does. The output convention is detected on the probe, the layout follows
+the framework of the model, and both can be stated explicitly.
 
 A model that exposes hard labels alone is rejected at construction time.
 Probability degradation is the quantity SOFI measures, so a label is not enough,
@@ -85,16 +85,20 @@ def _to_numpy(output) -> np.ndarray:
                     output = output[key]
                     break
     if isinstance(output, (list, tuple)):
+        # a single output is unambiguous, while several outputs leave the class
+        # scores unidentified, and guessing the first one would be silent
+        if len(output) != 1:
+            raise ValueError(
+                f"The model returned {len(output)} outputs, so the one holding the "
+                "class scores cannot be identified. Pass output_fn, a callable "
+                "that receives a batch and returns the class scores alone."
+            )
         output = output[0]
     if hasattr(output, "detach"):
-        output = output.detach()
+        # a PyTorch tensor, moved to the host whatever device holds it
+        output = output.detach().cpu()
     if hasattr(output, "numpy"):
-        try:
-            output = output.numpy()
-        except (RuntimeError, TypeError):
-            # a tensor held on an accelerator has to be moved first, and only
-            # that case needs it, so an eager TensorFlow tensor is left alone
-            output = output.cpu().numpy()
+        output = output.numpy()
     return np.asarray(output, dtype=float)
 
 
@@ -134,7 +138,10 @@ class ClassifierWrapper:
     channels_first : {"auto", True, False}, default="auto"
         Whether the model expects the channel axis before the two spatial axes,
         which is the PyTorch convention, or after them, which is the Keras
-        convention. Under ``auto`` the probe tries both orientations.
+        convention. Under ``auto`` the convention of the framework is used,
+        channels first for a PyTorch module and channels last for every other
+        model, with no second attempt, so a model that departs from its
+        framework must state the layout.
     classes : sequence, optional
         Class labels in the order of the probability columns, used for
         reporting alone. They are read from the estimator when available.
@@ -193,6 +200,7 @@ class ClassifierWrapper:
         self.backend, self._raw = self._resolve_backend()
         self.classes = list(classes) if classes is not None else self._read_classes()
         self.n_classes: Optional[int] = None
+        self.input_form_: Optional[str] = None
         self.n_calls_ = 0
 
     # ----------------------------------------------------------- resolution
@@ -242,11 +250,10 @@ class ClassifierWrapper:
     def _read_classes(self):
         for attribute in ("classes_", "classes"):
             values = getattr(self.model, attribute, None)
-            if values is not None:
-                try:
-                    return list(values)
-                except TypeError:  # pragma: no cover - exotic attributes
-                    return None
+            # an attribute that is not a sequence, such as a count of classes,
+            # does not name the classes, so it is not read as their names
+            if values is not None and not isinstance(values, (str, bytes)) and hasattr(values, "__iter__"):
+                return list(values)
         # the image models of transformers carry their labels in the config
         config = getattr(self.model, "config", None)
         mapping = getattr(config, "id2label", None)
@@ -290,58 +297,48 @@ class ClassifierWrapper:
             )
         probe = probe[: min(2, len(probe))]
 
-        layouts = (
-            [True, False] if self._channels_first == "auto" else [self._channels_first]
-        )
-        errors = []
-        for layout in layouts:
-            try:
-                raw = _to_numpy(self._raw(self._orient(probe, layout)))
-            except Exception as error:  # pragma: no cover - depends on user model
-                errors.append((layout, error))
-                continue
-            if raw.ndim == 1:
-                raw = raw.reshape(len(probe), -1)
-            if raw.ndim != 2 or raw.shape[0] != len(probe):
-                errors.append((layout, ValueError(f"output shaped {raw.shape}")))
-                continue
-            if raw.shape[1] < 2:
-                raise ValueError(
-                    "The model returned a single column of scores, so no "
-                    "alternative class exists and the probability of the "
-                    "predicted class can never fall. SOFI needs a classifier "
-                    "with at least two classes. A binary network ending in one "
-                    "sigmoid unit qualifies once its output is turned into two "
-                    "columns, which output_fn can do."
-                )
-            self._channels_first = layout
-            self.n_classes = int(raw.shape[1])
-            break
+        # "auto" means the convention of the framework, never a second attempt.
+        # Only PyTorch expects the channel axis before the spatial ones, and
+        # every other family receives the batch as the explainer holds it,
+        # channels last. A model that departs from its framework must say so
+        # through channels_first, since an estimator that flattens its input
+        # accepts either layout and a retry could read the pixels of a color
+        # image in the wrong order without any error
+        if self._channels_first == "auto":
+            layout = self.backend == "torch"
         else:
-            detail = "; ".join(
-                f"channels_first={layout} gave {type(err).__name__}, {err}"
-                for layout, err in errors
-            )
+            layout = bool(self._channels_first)
+        if self.backend == "sklearn":
+            self._resolve_input_form(probe, layout)
+        try:
+            raw = _to_numpy(self._raw(self._orient(probe, layout)))
+        except Exception as error:
             raise ValueError(
-                "The model did not return a matrix of class scores for the "
-                "probe batch under either channel layout. State the layout "
-                "through channels_first, or name the method that produces the "
-                "scores through output_fn. Details, " + detail
+                f"The model rejected the probe batch laid out with "
+                f"channels_first={layout}, with {type(error).__name__}, {error}. "
+                "State channels_first if the model expects the other layout, or "
+                "name the method that produces the scores through output_fn."
+            ) from error
+        if raw.ndim == 1:
+            raw = raw.reshape(len(probe), -1)
+        if raw.ndim != 2 or raw.shape[0] != len(probe):
+            raise ValueError(
+                f"The model returned an output shaped {raw.shape} for a probe of "
+                f"{len(probe)} images, where a matrix of class scores, one row per "
+                "image, was expected. Name the method that produces the scores "
+                "through output_fn."
             )
-
-        # a square image leaves both layouts admissible, so a warning says that
-        # the detection could not tell them apart and the choice was arbitrary
-        if (
-            self._channels_first is True
-            and probe.shape[1] == probe.shape[3]
-            and len(layouts) > 1
-        ):
-            warnings.warn(
-                "The probe is as tall as it has channels, so both channel "
-                "layouts produced a valid output and the first one was kept. "
-                "State channels_first explicitly if the model expects the other.",
-                stacklevel=2,
+        if raw.shape[1] < 2:
+            raise ValueError(
+                "The model returned a single column of scores, so no "
+                "alternative class exists and the probability of the "
+                "predicted class can never fall. SOFI needs a classifier "
+                "with at least two classes. A binary network ending in one "
+                "sigmoid unit qualifies once its output is turned into two "
+                "columns, which output_fn can do."
             )
+        self._channels_first = layout
+        self.n_classes = int(raw.shape[1])
 
         if self._output == "auto":
             self._output = "proba" if _is_probability(raw) else "logits"
@@ -353,27 +350,26 @@ class ClassifierWrapper:
                     stacklevel=2,
                 )
         elif self._output == "proba" and not _is_probability(raw):
-            warnings.warn(
-                "output='proba' was requested and the probe output does not sum "
-                "to one across the classes. The degradation curves will be read "
-                "on whatever scale the model produces.",
-                stacklevel=2,
+            raise ValueError(
+                "output='proba' was requested and the probe output is not a "
+                "matrix of probabilities, since its rows do not lie on the "
+                "simplex. Declare output='logits', or leave output='auto'."
             )
 
         if self.classes is None:
             self.classes = list(range(self.n_classes))
         elif len(self.classes) != self.n_classes:
-            warnings.warn(
+            raise ValueError(
                 f"{len(self.classes)} class labels were declared while the model "
-                f"returns {self.n_classes} columns of scores. The labels are used "
-                "for reporting alone, so the ranking is unaffected, yet a name "
-                "may be missing from a figure or a summary.",
-                stacklevel=2,
+                f"returns {self.n_classes} columns of scores. The labels name the "
+                "columns, and the training labels are mapped onto them, so both "
+                "counts must agree."
             )
         if self.verbose:
+            form = "" if self.input_form_ is None else f", input={self.input_form_}"
             print(
                 f"[sofiimg] backend {self.backend}, {self.n_classes} classes, "
-                f"channels_first={self._channels_first}, output={self._output}"
+                f"channels_first={self._channels_first}, output={self._output}{form}"
             )
         return self
 
@@ -393,14 +389,38 @@ class ClassifierWrapper:
         name = self._output_fn or default_name
         return getattr(self.model, name)
 
+    def _resolve_input_form(self, probe: np.ndarray, layout: bool) -> None:
+        """Decide once whether the estimator reads images or flattened rows.
+
+        An ordinary estimator reads one row per image, while a pipeline may
+        hold a step that reads images. The images are offered first, and the
+        rows only when the images are refused. The outcome is fixed for every
+        later query, so no call ever retries in another form, and it is
+        announced when verbose is set.
+        """
+        method = self._method("predict_proba")
+        batch = self._orient(probe, layout)
+        try:
+            method(batch)
+            self.input_form_ = "images"
+            return
+        except Exception as image_error:
+            try:
+                method(batch.reshape(len(batch), -1))
+            except Exception as row_error:
+                raise ValueError(
+                    "The estimator rejected the probe both as images, with "
+                    f"{type(image_error).__name__}, {image_error}, and as "
+                    f"flattened rows, with {type(row_error).__name__}, "
+                    f"{row_error}."
+                ) from row_error
+            self.input_form_ = "rows"
+
     def _raw_sklearn(self, batch: np.ndarray):
         method = self._method("predict_proba")
-        try:
-            return method(batch)
-        except Exception:
-            # an ordinary estimator reads one row per image, so a batch of
-            # images is flattened before the second attempt
+        if self.input_form_ == "rows":
             return method(batch.reshape(len(batch), -1))
+        return method(batch)
 
     def _raw_torch(self, batch: np.ndarray):
         import torch
@@ -435,11 +455,8 @@ class ClassifierWrapper:
             method = self._method("__call__")
             with guard:
                 return method(batch)
-        try:
-            with guard:
-                return self.model(batch, training=False)
-        except (TypeError, ValueError):  # pragma: no cover - older signatures
-            return self.model.predict(batch, verbose=0)
+        with guard:
+            return self.model(batch, training=False)
 
     # ---------------------------------------------------------- predictions
     def predict_proba(self, X) -> np.ndarray:
@@ -480,6 +497,11 @@ class ClassifierWrapper:
             self.n_calls_ += 1
             chunks.append(raw)
         raw = np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
+        if not np.all(np.isfinite(raw)):
+            raise ValueError(
+                "The model returned scores that are not finite, so no curve built "
+                "on them would mean anything. Check the input and the model."
+            )
         if self._output == "logits":
             raw = _softmax(raw)
         return raw
@@ -499,6 +521,68 @@ class ClassifierWrapper:
             Column position of the most probable class of each image.
         """
         return np.argmax(self.predict_proba(X), axis=1)
+
+    def label_positions(self, labels) -> np.ndarray:
+        """Column of the probability matrix that each label names.
+
+        A label may name a class, compared as text so that ``1`` and ``"1"``
+        agree, or it may be the integer position of a column, which is how
+        labels encoded as ``0`` to ``n_classes - 1`` are read. The two readings
+        are never mixed. When every label names a class the first one applies,
+        when every label is an integer position the second one applies, and
+        when both apply and disagree, as with classes ``[1, 0]``, the labels are
+        ambiguous and refused. A label matching neither reading is refused as
+        well, since a wrong column would silently direct an operator, or a
+        comparison, toward the wrong class.
+
+        Parameters
+        ----------
+        labels : array
+            Labels as they appear in the data.
+
+        Returns
+        -------
+        ndarray
+            One column position per label.
+        """
+        if self.classes is None or self.n_classes is None:
+            raise ValueError(
+                "The classes of the model are not known yet. Calibrate the "
+                "wrapper before mapping labels."
+            )
+        values = np.asarray(labels).ravel()
+        lookup = {str(value): position for position, value in enumerate(self.classes)}
+        by_name = (
+            np.array([lookup[str(value)] for value in values], dtype=int)
+            if all(str(value) in lookup for value in values)
+            else None
+        )
+        by_position = None
+        if values.dtype.kind in "iu" or (
+            values.dtype.kind == "f" and np.all(np.isfinite(values)) and np.all(values == np.round(values))
+        ):
+            codes = values.astype(int)
+            if np.all((codes >= 0) & (codes < self.n_classes)):
+                by_position = codes
+        if by_name is not None and by_position is not None and not np.array_equal(by_name, by_position):
+            raise ValueError(
+                f"The labels are ambiguous. They name the classes {list(self.classes)} "
+                "and are also valid column positions, and the two readings "
+                "disagree. Pass the labels as class names that are not integers, "
+                "or reorder classes so that each class sits at the position its "
+                "integer names."
+            )
+        if by_name is not None:
+            return by_name
+        if by_position is not None:
+            return by_position
+        unknown = sorted({str(value) for value in values} - set(lookup))
+        raise ValueError(
+            f"The labels {unknown[:5]} name no class of the model, whose columns "
+            f"are {list(self.classes)}, and they are not integer positions from 0 "
+            f"to {self.n_classes - 1} either. Pass labels as class names or as "
+            "column positions."
+        )
 
     def class_name(self, position: int) -> str:
         """Readable label of a class position, for the report and the figures.

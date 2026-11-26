@@ -15,18 +15,17 @@ the probability assigned to the class predicted before any perturbation, as in
 segment perturbation. No ground truth label takes part, which keeps explanations
 free from the bias induced by the error of the model.
 
-Normalization never enters the optimization. It is applied afterwards, for
-reporting and for drawing, and it follows the convention of the literature. The
-response of the unperturbed series is placed at one and the response of the
-fully perturbed series at zero. Both anchors are properties of the model and the
-instance rather than of a ranking, so every ranking evaluated on the same
-instance shares them, the reported score is the optimized score divided by a
-positive constant, and no ordering can change. The anchors are read off a
-reference sweep that also covers the fully marginalized image, so in the ordinary
-case they are exactly the two responses the convention prescribes. Should the
-fully marginalized response fail to be the lowest one, which happens when a
-segment is replaced with a constant the model reads with confidence, the
-anchors widen to the extremes the sweep observed and a warning names the cause.
+Normalization never enters the optimization. It is available afterwards
+through ``Objective.normalize``, and it follows the convention of the
+literature. The anchors are the highest and the lowest responses observed by a
+reference sweep that covers the unperturbed image, every segment marginalized
+alone and the greedy order followed cumulatively, so in the ordinary case they
+are the unperturbed response and the most degraded one. Both anchors are
+properties of the model and the instance rather than of a ranking, so every
+ranking evaluated on the same instance shares them, and no ordering can change.
+Nothing is clipped. When marginalization raises the response substantially
+above the unperturbed one, a warning names the cause, since that usually means
+the substitution leaves a pattern the model reads with confidence.
 """
 
 from __future__ import annotations
@@ -37,7 +36,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .perturbation import Perturbation
+from .perturbation import InadmissibleOperatorError, Perturbation
 from .segmentation import Segmentation
 
 __all__ = [
@@ -159,8 +158,22 @@ class Objective:
         proba = wrapper.predict_proba(self.instance[None, ...])[0]
         self.n_calls_ += 1
         self.baseline_proba_ = np.asarray(proba, dtype=float)
-        self.label = int(np.argmax(proba)) if label is None else int(label)
+        # the class change that defines sparsity is a change of the predicted
+        # class, so it is measured against the class predicted before any
+        # perturbation. That class and the tracked one coincide by default. When
+        # another class is tracked, comparing every step with it would report a
+        # change at the very first step, since the two already differ there
+        self.predicted_ = int(np.argmax(proba))
+        self.label = self.predicted_ if label is None else int(label)
         self.baseline_ = float(self.baseline_proba_[self.label])
+        if self.label != self.predicted_:
+            warnings.warn(
+                f"The tracked class at position {self.label} is not the one the "
+                f"model predicts, which sits at position {self.predicted_}. The "
+                "curves follow the tracked class, while the sparsity rate still "
+                "counts the segments needed before the predicted class changes.",
+                stacklevel=3,
+            )
 
         self.n_replicas = int(getattr(perturbation, "n_replicas", 1))
         self.template = np.repeat(self.instance[None, ...], self.n_replicas, axis=0)
@@ -197,26 +210,25 @@ class Objective:
         self.full_score_ = float(self.reference_curve_[-1])
 
         observed = list(alone) + list(self.reference_curve_) + [self.baseline_]
-        self.anchor_high_ = float(self.baseline_)
+        # the anchors are the extremes the reference sweep observed, which is the
+        # unperturbed response at the top whenever marginalization never raises
+        # the response. One definition holds in every case, so nothing is ever
+        # clipped onto the scale or widened after the fact
+        self.anchor_high_ = float(max(observed))
         self.anchor_low_ = float(min(observed))
 
-        # the unperturbed response should be the highest one. A marginal excursion
-        # above it is absorbed by the clipping, while a substantial one widens the
-        # scale, so that a curve is never flattened against a false ceiling
-        overshoot = float(max(observed)) - self.anchor_high_
+        overshoot = self.anchor_high_ - float(self.baseline_)
         span = self.anchor_high_ - self.anchor_low_
         systematic = overshoot > max(0.1 * span, _EPSILON)
 
         if span <= _EPSILON:
-            warnings.warn(
+            raise InadmissibleOperatorError(
                 "The response of the model never lowers when segments are "
-                "marginalized, so the degradation score carries no information. "
+                "marginalized, so a degradation score would carry no information. "
                 "Check that the instance is one the model handles well and that "
-                "the marginalization operator neutralizes the segments.",
-                stacklevel=5,
+                "the marginalization operator neutralizes the segments."
             )
-        elif systematic:
-            self.anchor_high_ = float(max(observed))
+        if systematic:
             warnings.warn(
                 "Marginalization leaves the model substantially more confident than "
                 "the unperturbed image, so the response it reaches is not the most "
@@ -252,15 +264,14 @@ class Objective:
         Returns
         -------
         list of float
-            The same curve inside the unit interval.
+            The same curve, with the highest response of the reference sweep at
+            one and the lowest at zero. A value outside the unit interval says
+            that the curve reached beyond the extremes of that sweep.
         """
         span = self.anchor_high_ - self.anchor_low_
-        if span <= _EPSILON:
-            return [1.0 for _ in scores]
-        return [
-            float(min(max((float(score) - self.anchor_low_) / span, 0.0), 1.0))
-            for score in scores
-        ]
+        # no clipping, since a ranking other than the reference one may reach
+        # beyond the extremes of the sweep, and that must stay visible
+        return [(float(score) - self.anchor_low_) / span for score in scores]
 
     # --------------------------------------------------------------- scoring
     def _perturb(self, state: np.ndarray, position: int) -> None:
@@ -463,7 +474,7 @@ class Objective:
         if proba.size == 0:
             return None
         predicted = np.argmax(proba[1:], axis=1)
-        flips = np.flatnonzero(predicted != self.label)
+        flips = np.flatnonzero(predicted != self.predicted_)
         return None if flips.size == 0 else int(flips[0]) + 1
 
     def sparsity(self, evaluation: RankingEvaluation):

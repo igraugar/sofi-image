@@ -8,11 +8,10 @@ area rewards sparsity and faithfulness at once, so the explanation isolates the
 smallest set of segments that changes the decision.
 
 The segments are the unit of interpretation and they belong to the user. SLIC
-segments are the default, since they follow the content of the image and
-stay compact enough to point at, a rectangular patch grid is what makes several
-explanations comparable and what aligns an explanation with the tokens of a
-vision transformer, and and a label map produced by any
-other library enters through the same argument.
+segments are the default, since they follow the content of the image and stay
+compact enough to point at, and a label map produced by any other library
+enters through the same argument. A label map shared by every image is also
+what makes explanations of different images comparable.
 
 This package is the image counterpart of ``sofits``. Parameter names, the
 explainer interface, the explanation object and the figures of the degradation
@@ -51,6 +50,7 @@ from .perturbation import (
     BackgroundPerturbation,
     BlurPerturbation,
     ConstantPerturbation,
+    InadmissibleOperatorError,
     InpaintPerturbation,
     LineSearchPerturbation,
     LowNegPerturbation,
@@ -62,6 +62,7 @@ from .perturbation import (
     RandomConstantPerturbation,
     RoadPerturbation,
     SegmentMeanPerturbation,
+    StableConstantPerturbation,
     make_perturbation,
 )
 from .plotting import (
@@ -90,7 +91,7 @@ from .segmentation import (
     slic_segmentation,
 )
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 __all__ = [
     "SOFIExplainer",
@@ -104,6 +105,7 @@ __all__ = [
     "build_segmentation",
     "boundaries_of",
     "resize_labels",
+    "InadmissibleOperatorError",
     "Perturbation",
     "PerturbationContext",
     "ConstantPerturbation",
@@ -118,6 +120,7 @@ __all__ = [
     "LowNegPerturbation",
     "OppositeClassMeanPerturbation",
     "NearestUnlikeNeighborPerturbation",
+    "StableConstantPerturbation",
     "make_perturbation",
     "CLASS_AGNOSTIC",
     "CLASS_DIRECTED",

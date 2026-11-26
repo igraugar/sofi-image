@@ -24,9 +24,9 @@ the partition to the anatomy of interest keeps the explanation inside the segmen
 a reader is willing to reason about.
 
 Segmentation always applies to one instance, since the segments of one image say
-nothing about the segments of another. The patch grid is the exception, and it is
-also what makes an explanation comparable with the token grid of a vision
-transformer.
+nothing about the segments of another. A label map shared by every image is
+the exception, and it is what makes explanations of different images
+comparable.
 """
 
 from __future__ import annotations
@@ -213,6 +213,18 @@ class Segmentation:
                 "A segmentation is described by a label map shaped (height, "
                 f"width), and the array received has shape {label_map.shape}."
             )
+        if label_map.dtype == bool:
+            raise ValueError(
+                "A boolean array is not a label map. Pass it through "
+                "segmentation_from_mask, which reads its true pixels as one "
+                "segment, or as a region of interest through mask."
+            )
+        if not np.issubdtype(label_map.dtype, np.integer):
+            if not np.all(np.isfinite(label_map)) or not np.all(label_map == np.round(label_map)):
+                raise ValueError(
+                    "A label map must hold integers, and the array received holds "
+                    "values that are not whole numbers."
+                )
         label_map = label_map.astype(int, copy=True)
         values = [int(v) for v in np.unique(label_map) if v >= 0]
         if not values:
@@ -443,6 +455,21 @@ def slic_segmentation(
     image, channel_axis = _for_skimage(instance, rescale=rescale)
     if int(n_segments) < 1:
         raise ValueError("n_segments must be a positive integer.")
+    if convert2lab and channel_axis is None:
+        raise ValueError(
+            "convert2lab=True converts a three channel image to CIELAB, and this "
+            f"image holds {instance.shape[-1]} channel(s). Leave convert2lab off."
+        )
+    if mask is not None:
+        mask = np.asarray(mask)
+        if mask.dtype != bool or mask.shape != instance.shape[:2]:
+            raise ValueError(
+                "mask must be a boolean array shaped like the image, "
+                f"{instance.shape[:2]}, and the array received is {mask.dtype} "
+                f"shaped {mask.shape}."
+            )
+        if not mask.any():
+            raise ValueError("The region of interest is empty.")
 
     labels = slic(
         image,
@@ -451,15 +478,30 @@ def slic_segmentation(
         sigma=float(sigma),
         max_num_iter=int(max_num_iter),
         enforce_connectivity=bool(enforce_connectivity),
-        convert2lab=bool(convert2lab) if channel_axis is not None else False,
+        convert2lab=bool(convert2lab),
         channel_axis=channel_axis,
         start_label=0,
-        mask=None if mask is None else np.asarray(mask, dtype=bool),
+        mask=mask,
     )
     labels = np.asarray(labels, dtype=int)
     if mask is not None:
-        # SLIC numbers a masked partition from one and leaves zero outside
-        labels = labels - 1
+        # scikit-image labels the pixels outside a mask with start_label - 1, so
+        # with start_label=0 they already hold -1 and the inside starts at zero.
+        # The outside is set explicitly and the inside renumbered from zero, so
+        # the result does not depend on that convention and no segment of the
+        # region of interest is ever pushed below zero
+        labels = np.where(mask, labels - labels[mask].min(), -1)
+        # every pixel of the region must belong to a segment. A pixel left out
+        # could never be ranked or marginalized, which is the failure the
+        # renumbering above corrects, so a regression stops here rather than
+        # producing an explanation that silently ignores part of the region
+        uncovered = int(np.count_nonzero(labels[mask] < 0))
+        if uncovered:
+            raise RuntimeError(
+                f"SLIC left {uncovered} pixels of the region of interest outside "
+                "every segment. Report this together with the installed version "
+                "of scikit-image."
+            )
     params = {
         "n_segments": int(n_segments),
         "compactness": float(compactness),
@@ -552,6 +594,11 @@ def build_segmentation(x, segmentation="slic", **kwargs) -> Segmentation:
     instance = _as_instance(x)
     height, width, n_channels = instance.shape
 
+    if not isinstance(segmentation, str) and kwargs:
+        raise ValueError(
+            f"A ready partition takes no procedure arguments, and {sorted(kwargs)} "
+            "were given."
+        )
     if isinstance(segmentation, Segmentation):
         if segmentation.shape != (height, width):
             raise ValueError(
@@ -563,7 +610,7 @@ def build_segmentation(x, segmentation="slic", **kwargs) -> Segmentation:
 
     if not isinstance(segmentation, str):
         array = np.asarray(segmentation)
-        if array.shape[:2] != (height, width):
+        if array.shape != (height, width):
             raise ValueError(
                 f"A label map must be shaped {(height, width)} to describe this "
                 f"instance, and the array received has shape {array.shape}."
@@ -572,11 +619,22 @@ def build_segmentation(x, segmentation="slic", **kwargs) -> Segmentation:
 
     name = _ALIASES.get(segmentation.lower(), segmentation.lower())
     if name == "mask":
+        extra = sorted(set(kwargs) - {"mask"})
+        if extra:
+            raise ValueError(
+                f"segmentation='mask' reads a label map alone, so {extra} would "
+                "be ignored. Remove them."
+            )
         mask = kwargs.get("mask")
         if mask is None:
             raise ValueError(
                 "segmentation='mask' needs the mask argument, which holds one "
                 "integer label per pixel."
+            )
+        if np.asarray(mask).shape != (height, width):
+            raise ValueError(
+                f"A label map must be shaped {(height, width)} to describe this "
+                f"instance, and the array received has shape {np.asarray(mask).shape}."
             )
         return segmentation_from_mask(mask, n_channels=n_channels)
 
@@ -597,5 +655,9 @@ def build_segmentation(x, segmentation="slic", **kwargs) -> Segmentation:
         "rescale",
         "mask",
     }
-    options = {k: v for k, v in kwargs.items() if k in accepted}
-    return slic_segmentation(instance, **options)
+    unknown = sorted(set(kwargs) - accepted)
+    if unknown:
+        raise ValueError(
+            f"SLIC does not take {unknown}. Its arguments are {sorted(accepted)}."
+        )
+    return slic_segmentation(instance, **kwargs)

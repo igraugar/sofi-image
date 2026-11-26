@@ -11,7 +11,12 @@ import numpy as np
 from .explanation import SOFIExplanation
 from .model import ClassifierWrapper
 from .objective import Objective, degradation_score, modularity_gap
-from .perturbation import DEFAULT_CANDIDATES, PerturbationContext, make_perturbation
+from .perturbation import (
+    DEFAULT_CANDIDATES,
+    InadmissibleOperatorError,
+    PerturbationContext,
+    make_perturbation,
+)
 from .report import describe_instance, instance_report
 from .search import greedy_ranking, hill_climbing
 from .segmentation import Segmentation, build_segmentation
@@ -57,13 +62,23 @@ def _as_instance(x) -> np.ndarray:
 def _as_mask(mask, instance) -> np.ndarray:
     """Read a region of interest and refuse one that cannot describe the image.
 
-    A mask is boolean, so any array is thresholded above zero, which accepts a
-    binary image stored as bytes as readily as one stored as booleans. It also
-    has to cover the image it restricts, since a region of interest computed at
-    another resolution would rank pixels that are not the ones it names.
+    A mask is binary. Booleans are read as they are, and an integer or float
+    array is accepted only when it holds two values at most, zero for the
+    outside and one or 255 for the inside, which covers a binary image stored as
+    bytes. A soft mask, such as the probabilities of a segmentation network,
+    is refused rather than thresholded, since the threshold is a decision the
+    caller has to make. A mask with a channel axis is accepted only when every
+    channel agrees. It also has to cover the image it restricts, since a region
+    of interest computed at another resolution would rank pixels that are not
+    the ones it names.
     """
     array = np.asarray(mask)
     if array.ndim == 3:
+        if not all(np.array_equal(array[..., 0], array[..., k]) for k in range(1, array.shape[-1])):
+            raise ValueError(
+                "The region of interest has channels that disagree, so it does not "
+                "name one set of pixels. Pass a mask shaped (height, width)."
+            )
         array = array[..., 0]
     if array.ndim != 2:
         raise ValueError(
@@ -76,13 +91,109 @@ def _as_mask(mask, instance) -> np.ndarray:
             f"holds {instance.shape[:2]}. Resize the mask with nearest neighbor "
             "sampling before it is passed, so that no label is invented."
         )
-    binary = array > 0 if array.dtype != bool else array
+    if array.dtype == bool:
+        binary = array
+    else:
+        values = set(np.unique(array).tolist())
+        if not (values <= {0, 1} or values <= {0, 255}):
+            raise ValueError(
+                "A region of interest must be binary, with zero outside and one or "
+                f"255 inside, and the mask received holds {len(values)} distinct "
+                "values. Threshold it explicitly before passing it."
+            )
+        binary = array > 0
     if not binary.any():
         raise ValueError(
             "The region of interest is empty, so there is nothing to segment "
             "and nothing to rank."
         )
     return binary
+
+
+def _resolve_seed(seed) -> int:
+    """A concrete integer seed, drawn afresh when none was given.
+
+    An explanation records the seed its operator was fitted with, so a ranking
+    can be rescored later under the very same substitution. Without it, two
+    calls that left the seed unset would fit randomized operators, such as
+    ``lowneg`` or ``background``, on different draws.
+    """
+    if seed is None:
+        return int(np.random.SeedSequence().generate_state(1)[0])
+    if isinstance(seed, np.random.Generator):
+        return int(seed.integers(2 ** 32))
+    return int(seed)
+
+
+_SLIC_ARGUMENTS = frozenset(
+    {"n_segments", "compactness", "sigma", "max_num_iter", "enforce_connectivity",
+     "convert2lab", "rescale"}
+)
+
+
+def _procedure_name(spec):
+    """Normalized name of a segmentation procedure, or None for a ready partition."""
+    if isinstance(spec, str):
+        name = spec.lower()
+        return "slic" if name in ("segment", "segments") else name
+    return None
+
+
+def _same_procedure(first, second) -> bool:
+    """Whether two segmentation arguments name the same procedure."""
+    name = _procedure_name(first)
+    return first is second if name is None else name == _procedure_name(second)
+
+
+def _check_procedure_arguments(spec, params) -> None:
+    """Refuse arguments the procedure would not read.
+
+    An argument the procedure ignores is a silent misconfiguration, such as a
+    misspelled ``n_segment`` or a segment count given beside a label map, so it
+    is an error. The region of interest is checked elsewhere.
+    """
+    keys = set(params) - {"mask"}
+    name = _procedure_name(spec)
+    if name is not None and name not in ("slic", "mask"):
+        raise ValueError(
+            f"Unknown segmentation procedure {spec!r}. SLIC is the only procedure "
+            "the package offers, and segments computed elsewhere enter as a label "
+            "map, through segmentation='mask' or as an array."
+        )
+    if name == "slic":
+        unknown = sorted(keys - _SLIC_ARGUMENTS)
+        if unknown:
+            raise ValueError(
+                f"SLIC does not take {unknown}. Its arguments are "
+                f"{sorted(_SLIC_ARGUMENTS)}."
+            )
+    elif keys:
+        target = "a label map" if name == "mask" else "a ready partition"
+        raise ValueError(
+            f"{sorted(keys)} configure SLIC, and the segmentation given is "
+            f"{target}, which would ignore them. Remove them."
+        )
+
+
+def _names_label_map(spec) -> bool:
+    """Whether a segmentation argument asks for a label map given under 'mask'."""
+    return isinstance(spec, str) and spec.lower() == "mask"
+
+
+def _restrict(seg: Segmentation, roi: np.ndarray) -> Segmentation:
+    """Leave the pixels outside a region of interest out of every segment.
+
+    A segment straddling the border keeps its inside part alone, and a segment
+    lying wholly outside disappears, so the outside can never be ranked or
+    marginalized whatever produced the partition.
+    """
+    labels = np.where(roi, seg.mask, -1)
+    if not (labels >= 0).any():
+        raise ValueError(
+            "No segment of the partition reaches into the region of interest, "
+            "so there is nothing to rank."
+        )
+    return Segmentation(labels, n_channels=seg.n_channels, method=seg.method, params=seg.params)
 
 
 def _as_dataset(X) -> np.ndarray:
@@ -116,10 +227,8 @@ def _budget(value, name: str, minimum: int = 0) -> int:
 def _progress(iterable, enabled: bool, description: str):
     if not enabled:
         return iterable
-    try:
-        from tqdm.auto import tqdm
-    except ImportError:  # pragma: no cover - optional
-        return iterable
+    from tqdm.auto import tqdm
+
     return tqdm(iterable, desc=description)
 
 
@@ -143,7 +252,7 @@ class SOFIExplainer:
     Segmentation applies to one image at a time, since segments differ from
     image to image, so a ranking describes one decision. Rankings can be pooled
     across images only when the segmentation is shared by all of them, which
-    happens with a patch grid and with an expert label map.
+    happens with an expert label map applied to every image.
 
     Parameters
     ----------
@@ -170,8 +279,11 @@ class SOFIExplainer:
         the probability simplex.
     channels_first : {"auto", True, False}, default="auto"
         Whether the model expects the channel axis before the two spatial axes.
+        Under ``auto`` the convention of the framework is used, channels first
+        for a PyTorch module and channels last otherwise.
     classes : sequence, optional
-        Class labels in the order of the probability columns, for reporting.
+        Class labels in the order of the probability columns. A training label
+        names one of them or gives the integer position of its column.
     batch_size : int, optional
         Largest number of images sent to the model in one call, which keeps the
         memory bounded when a partition of many segments is multiplied by the
@@ -181,8 +293,8 @@ class SOFIExplainer:
         of each procedure.
     segmentation_params : dict, optional
         Arguments of the segmentation, such as ``n_segments``, ``compactness``
-        and ``sigma`` for the segment procedures, ``patch_size`` for the
-        grid, and ``mask`` for a label map.
+        and ``sigma`` for SLIC, and ``mask`` for a label map. An argument the
+        procedure would not read is refused.
     marginalization : str, Perturbation, number or sequence, default="mean"
         Operator that neutralizes a segment. ``"auto"`` runs the search once per
         candidate operator and keeps the best outcome, and an explicit sequence
@@ -284,9 +396,27 @@ class SOFIExplainer:
         if self.y_train is not None and len(self.X_train) != len(self.y_train):
             raise ValueError("X_train and y_train hold a different number of instances.")
 
-        self.segmentation = segmentation
         self.segmentation_params = dict(segmentation_params or {})
-        self.mask = self.segmentation_params.pop("mask", None) if mask is None else mask
+        declared = self.segmentation_params.pop("method", None)
+        if declared is not None and not _same_procedure(declared, segmentation):
+            raise ValueError(
+                f"segmentation={segmentation!r} and segmentation_params "
+                f"method={declared!r} name different procedures. Name one."
+            )
+        self.segmentation = segmentation
+        # under segmentation="mask" the 'mask' entry of segmentation_params is
+        # the label map itself, so it stays there instead of being read as a
+        # boolean region of interest, which would merge every segment into one
+        if _names_label_map(segmentation):
+            self.mask = mask
+        else:
+            if mask is not None and "mask" in self.segmentation_params:
+                raise ValueError(
+                    "A region of interest was given both as mask and inside "
+                    "segmentation_params. Give it once."
+                )
+            self.mask = self.segmentation_params.pop("mask", None) if mask is None else mask
+        _check_procedure_arguments(segmentation, self.segmentation_params)
         self.marginalization = marginalization
         self.marginalization_params = dict(marginalization_params or {})
         self.initialization = initialization
@@ -296,12 +426,19 @@ class SOFIExplainer:
         self.accept_equal = bool(accept_equal)
         self.surge_tolerance = float(surge_tolerance)
         self.min_drop = float(min_drop)
+        for name, value in (("surge_tolerance", self.surge_tolerance), ("min_drop", self.min_drop)):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} is a fraction and must lie in [0, 1], not {value}.")
         self.check_modularity = bool(check_modularity)
         self.random_state = random_state
         self.verbose = bool(verbose)
         self.progress = bool(progress)
 
         self.wrapper.calibrate(self.X_train[: min(4, len(self.X_train))])
+        if self.y_train is not None:
+            # every training label must name a column of the model, which is
+            # checked once here rather than when an operator first needs it
+            self.wrapper.label_positions(self.y_train)
 
     # ------------------------------------------------------------- inspection
     def _check_instance(self, instance: np.ndarray) -> None:
@@ -313,6 +450,7 @@ class SOFIExplainer:
         for. Failing at this point turns a confusing error inside the estimator
         into a readable one.
         """
+        _finite(instance, "The image")
         expected = self.X_train.shape[1:]
         if instance.shape != expected:
             raise ValueError(
@@ -344,9 +482,10 @@ class SOFIExplainer:
             and every pixel outside it stays out of the explanation, so nothing
             beyond the segment can ever be ranked or marginalized.
         **overrides : dict
-            Arguments of the procedure, such as ``n_segments``, ``compactness``,
-            ``sigma`` or ``patch_size``. They override the ones the explainer
-            was built with, for this call alone.
+            Arguments of the procedure, such as ``n_segments``, ``compactness``
+            or ``sigma``. They override the ones the explainer was built with,
+            for this call alone, and an argument the procedure of this call
+            would not read is refused.
 
         Returns
         -------
@@ -354,14 +493,52 @@ class SOFIExplainer:
             The partition, which can be passed to :meth:`explain`.
         """
         instance = _as_instance(x)
-        params = dict(self.segmentation_params)
+        overrides = dict(overrides)
+        declared = overrides.pop("method", None)
+        if segmentation is not None and declared is not None:
+            raise ValueError("Give the procedure as segmentation or as method, not both.")
+        chosen = segmentation if segmentation is not None else declared
+        kind = self.segmentation if chosen is None else chosen
+        # the arguments given to the constructor belong to the procedure the
+        # constructor names, so they apply only when that procedure runs, while
+        # the arguments of this call must fit the procedure of this call
+        params = (
+            dict(self.segmentation_params)
+            if chosen is None or _same_procedure(chosen, self.segmentation)
+            else {}
+        )
+        _check_procedure_arguments(kind, overrides)
         params.update(overrides)
-        declared = params.pop("method", None)
         segment = self.mask if mask is None else mask
+        if _names_label_map(kind):
+            # the label map travels under 'mask'. A region of interest given
+            # beside it is applied by leaving its outside out of every segment
+            if mask is not None and "mask" not in params:
+                params["mask"] = mask
+                segment = self.mask
+            if "mask" not in params:
+                return build_segmentation(instance, kind, **params)
+            label_map = np.asarray(params["mask"])
+            # a boolean label map names one segment, as segmentation_from_mask
+            # reads it, and any other map is validated by Segmentation itself
+            if label_map.dtype == bool:
+                label_map = np.where(label_map, 0, -1)
+            if label_map.shape != instance.shape[:2]:
+                raise ValueError(
+                    f"A label map must be shaped {instance.shape[:2]} to describe "
+                    f"this image, and the array received has shape {label_map.shape}."
+                )
+            if segment is not None:
+                label_map = np.where(_as_mask(segment, instance), label_map, -1)
+            params["mask"] = label_map
+            return build_segmentation(instance, kind, **params)
+        if isinstance(kind, Segmentation) or not isinstance(kind, str):
+            # a ready partition takes no procedure arguments
+            ready = build_segmentation(instance, kind)
+            return ready if segment is None else _restrict(ready, _as_mask(segment, instance))
         if segment is not None:
             params["mask"] = _as_mask(segment, instance)
-        kind = segmentation if segmentation is not None else declared
-        return build_segmentation(instance, self.segmentation if kind is None else kind, **params)
+        return build_segmentation(instance, kind, **params)
 
     def inspect(
         self,
@@ -416,7 +593,7 @@ class SOFIExplainer:
         seg = (
             self.segment(instance, mask=mask)
             if segmentation is None
-            else self._check_segmentation(instance, segmentation)
+            else self._check_segmentation(instance, segmentation, mask)
         )
         probabilities = self.wrapper.predict_proba(instance[None, ...])[0]
         facts = describe_instance(
@@ -436,9 +613,12 @@ class SOFIExplainer:
         return facts
 
     # ---------------------------------------------------------------- explain
-    @staticmethod
-    def _check_segmentation(instance: np.ndarray, seg: Segmentation) -> Segmentation:
-        """Refuse a segmentation that was built for a different shape."""
+    def _check_segmentation(self, instance: np.ndarray, seg: Segmentation, mask=None) -> Segmentation:
+        """Refuse a segmentation built for a different shape, and confine it.
+
+        A region of interest given beside a ready segmentation is applied to it
+        rather than dropped, so that the pixels outside it are never ranked.
+        """
         if seg.shape != instance.shape[:2]:
             raise ValueError(
                 f"The segmentation covers {seg.height} by {seg.width} pixels and "
@@ -446,7 +626,10 @@ class SOFIExplainer:
                 "segmentation belongs to one image size, so build a new one or "
                 "reuse the image it was made for."
             )
-        return seg
+        segment = self.mask if mask is None else mask
+        if segment is None:
+            return seg
+        return _restrict(seg, _as_mask(segment, instance))
 
     def explain(
         self,
@@ -506,12 +689,12 @@ class SOFIExplainer:
         seg = (
             self.segment(instance, mask=mask)
             if segmentation is None
-            else self._check_segmentation(instance, segmentation)
+            else self._check_segmentation(instance, segmentation, mask)
         )
         spec = self.marginalization if marginalization is None else marginalization
         self._display = display
         show = self.progress if verbose is None else bool(verbose)
-        seed = self.random_state if random_state is None else random_state
+        seed = _resolve_seed(self.random_state if random_state is None else random_state)
 
         settings = dict(
             label=label,
@@ -571,6 +754,8 @@ class SOFIExplainer:
         segmentation: Optional[Segmentation] = None,
         marginalization=None,
         label: Optional[int] = None,
+        mask=None,
+        random_state=None,
     ) -> SOFIExplanation:
         """Evaluate a ranking produced elsewhere under the same protocol.
 
@@ -592,6 +777,14 @@ class SOFIExplainer:
             Operator for this call alone.
         label : int, optional
             Position of the class whose probability is tracked.
+        mask : array, optional
+            Boolean region of interest, applied as in :meth:`explain`.
+        random_state : int or Generator, optional
+            Seed of the draws the operator makes. Operators that draw at random,
+            such as ``lowneg`` or ``background``, must be fitted with the seed of
+            the explanation a ranking came from, recorded as
+            ``explanation.random_state``, for the score to describe the same
+            substitution. The seed of the explainer is used when it is omitted.
 
         Returns
         -------
@@ -603,7 +796,7 @@ class SOFIExplainer:
         seg = (
             self.segment(instance, mask=mask)
             if segmentation is None
-            else self._check_segmentation(instance, segmentation)
+            else self._check_segmentation(instance, segmentation, mask)
         )
         return self._explain_once(
             instance,
@@ -614,7 +807,7 @@ class SOFIExplainer:
             max_iterations=0,
             patience=None,
             n_restarts=0,
-            seed=self.random_state,
+            seed=self.random_state if random_state is None else random_state,
             verbose=False,
         )
 
@@ -650,7 +843,7 @@ class SOFIExplainer:
         seg = (
             self.segment(instance, mask=mask)
             if segmentation is None
-            else self._check_segmentation(instance, segmentation)
+            else self._check_segmentation(instance, segmentation, mask)
         )
         spec = self.marginalization if marginalization is None else marginalization
         self._display = display
@@ -683,7 +876,7 @@ class SOFIExplainer:
             segmentation=seg,
         )
         operator.fit(context)
-        operator.warn_if_taper_is_idle(seg)
+        operator.check_taper(seg)
         objective = Objective(self.wrapper, instance, seg, operator, label=position)
         return objective, operator
 
@@ -722,6 +915,7 @@ class SOFIExplainer:
         verbose,
     ) -> SOFIExplanation:
         started = time.time()
+        seed = _resolve_seed(seed)
         rng = np.random.default_rng(seed)
         objective, operator = self._build_objective(instance, seg, spec, label, rng)
         calls_before = objective.n_calls_
@@ -785,6 +979,7 @@ class SOFIExplainer:
             n_evaluations=result["n_evaluations"],
             n_model_calls=objective.n_calls_ - calls_before,
             runtime=time.time() - started,
+            random_state=seed,
         )
 
     def _explain_best_of(self, instance, seg, candidates, verbose=False, **kwargs) -> SOFIExplanation:
@@ -806,9 +1001,11 @@ class SOFIExplainer:
         large area while describing nothing, so the selection first discards
         every candidate whose terminal response climbs by more than
         ``surge_tolerance`` of the untouched response above the lowest point it
-        reached, and only then maximizes the score among what survives. When no
-        candidate survives, the one with the smallest surge is kept and a
-        warning says that every operator recovered.
+        reached, and only then maximizes the score among what survives. A
+        candidate that raises :class:`InadmissibleOperatorError` is recorded as
+        inadmissible with its reason, while any other error stops the run. When
+        no candidate survives, an :class:`InadmissibleOperatorError` lists every
+        trial, since no operator is left whose curve can be read.
 
         A small surge is left admissible on purpose. Marginalizing a segment
         that holds nothing but noise can genuinely help the classifier, so a
@@ -819,60 +1016,50 @@ class SOFIExplainer:
         floor = float(kwargs.pop("min_drop", self.min_drop))
         trials = []
         for spec in _progress(candidates, verbose, "SOFI operators"):
+            name = spec if isinstance(spec, str) else type(spec).__name__
             try:
                 explanation = self._explain_once(instance, seg, spec, verbose=False, **kwargs)
-            except (ValueError, ImportError) as error:
-                warnings.warn(
-                    f"The '{spec}' operator was skipped, {type(error).__name__}, {error}",
-                    stacklevel=3,
+            except InadmissibleOperatorError as error:
+                # the operator is configured correctly and has nothing admissible
+                # to offer on this image, which is a finding recorded in the
+                # trials. Every other error stops the run
+                trials.append(
+                    {"operator": name, "detail": str(error), "ds": float("nan"),
+                     "sparsity_rate": float("nan"), "drop": float("nan"),
+                     "surge": float("nan"), "admissible": False,
+                     "reason": "inadmissible operator", "explanation": None}
                 )
                 continue
+            drop, surge = explanation.drop, explanation.surge
+            reasons = []
+            if drop < floor:
+                reasons.append(f"drop {drop:.3f} below min_drop {floor}")
+            if surge > tolerance:
+                reasons.append(f"surge {surge:.3f} above surge_tolerance {tolerance}")
             trials.append(
                 {
                     "operator": explanation.perturbation.get("operator"),
                     "detail": explanation.perturbation.get("detail"),
                     "ds": explanation.ds,
                     "sparsity_rate": explanation.sparsity_rate,
-                    "drop": explanation.drop,
-                    "surge": explanation.surge,
-                    "admissible": explanation.drop >= floor and explanation.surge <= tolerance,
+                    "drop": drop,
+                    "surge": surge,
+                    "admissible": not reasons,
+                    "reason": "; ".join(reasons) or "admissible",
                     "explanation": explanation,
                 }
             )
-        if not trials:
-            raise ValueError(
-                "Every candidate operator failed, so no explanation could be "
-                "produced. Inspect the warnings above for the reasons."
-            )
 
         admissible = [trial for trial in trials if trial["admissible"]]
-        if admissible:
-            winner = max(admissible, key=lambda trial: trial["ds"])
-        else:
-            moving = [trial for trial in trials if trial["drop"] >= floor]
-            if moving:
-                winner = min(moving, key=lambda trial: trial["surge"])
-                warnings.warn(
-                    "Every operator that moved the model left it recovering by "
-                    f"more than {tolerance:.0%} of the untouched response once "
-                    f"every segment was marginalized, the mildest being "
-                    f"'{winner['operator']}' at {winner['surge']:.0%}. The "
-                    "reported area is then hard to read as progressive evidence "
-                    "removal.",
-                    stacklevel=3,
-                )
-            else:
-                winner = max(trials, key=lambda trial: trial["drop"])
-                warnings.warn(
-                    "No candidate operator lowered the response by as much as "
-                    f"{floor:.0%} of its starting value, the largest fall being "
-                    f"{winner['drop']:.1%} under '{winner['operator']}'. The "
-                    "degradation scores in the trials describe a range of a few "
-                    "thousandths stretched across the unit interval rather than "
-                    "evidence that was removed, so none of them should be read "
-                    "as a measurement.",
-                    stacklevel=3,
-                )
+        if not admissible:
+            summary = "; ".join(f"{t['operator']}, {t['reason']}" for t in trials)
+            raise InadmissibleOperatorError(
+                "No candidate operator is admissible on this image, so automatic "
+                "selection has no operator to offer. Each candidate either "
+                f"failed to lower the response by min_drop={floor} or recovered "
+                f"by more than surge_tolerance={tolerance}. Trials, {summary}."
+            )
+        winner = max(admissible, key=lambda trial: trial["ds"])
         best = winner["explanation"]
         for trial in trials:
             trial.pop("explanation")
@@ -952,12 +1139,7 @@ def select_reliable_instances(
         wrapper.calibrate(data[: min(4, len(data))])
 
     predicted = np.argmax(wrapper.predict_proba(data), axis=1)
-    names = [str(name) for name in (wrapper.classes or range(wrapper.n_classes))]
-    lookup = {name: position for position, name in enumerate(names)}
-    truth = np.array([lookup.get(str(value), -1) for value in labels], dtype=int)
-    if np.any(truth < 0):
-        # labels that do not match the declared classes are compared as integers
-        truth = labels.astype(int)
+    truth = wrapper.label_positions(labels)
 
     mask = predicted == truth
     return (data[mask], mask) if return_mask else data[mask]

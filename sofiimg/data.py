@@ -50,8 +50,8 @@ class ImageDataset:
         Labels, kept as the names of the directories they were read from, so
         that reports stay readable.
     classes : list
-        Distinct labels in ascending order, which is the order of the
-        probability columns of a classifier trained on ``y_train``.
+        Distinct labels in the order they were read, which is ascending unless
+        the caller gave another order. ``codes`` maps labels onto this order.
     name : str
         Name of the problem, used in the summary line.
     source : str
@@ -136,11 +136,16 @@ def _read_split(directory: Path, classes: Optional[Sequence] = None, color: bool
     """Read one split, namely one directory holding one directory per class."""
     from PIL import Image
 
+    # classes given by the caller keep the order the caller chose, since that
+    # order decides the integer codes, and the folders are read alphabetically
+    # only when no order was given
     names = (
-        sorted(str(name) for name in classes)
+        [str(name) for name in classes]
         if classes is not None
         else sorted(child.name for child in directory.iterdir() if child.is_dir())
     )
+    if len(set(names)) != len(names):
+        raise ValueError(f"The classes {names} repeat a name.")
     if not names:
         raise FileNotFoundError(
             f"The directory {directory} holds no subdirectory, so no class can "
@@ -189,7 +194,15 @@ def _read_masks(directory: Path, paths: Sequence[str], root: Path) -> np.ndarray
             probe = candidate.with_suffix(suffix)
             if probe.exists():
                 with Image.open(probe) as handle:
-                    masks.append(np.asarray(handle.convert("L")) > 127)
+                    values = np.asarray(handle.convert("L"))
+                levels = set(np.unique(values).tolist())
+                if not (levels <= {0, 255} or levels <= {0, 1}):
+                    raise ValueError(
+                        f"The mask {probe} is not binary, since it holds "
+                        f"{len(levels)} grey levels. A mask must hold zero outside "
+                        "and 255, or one, inside."
+                    )
+                masks.append(values > 0)
                 break
         else:
             raise FileNotFoundError(
@@ -333,6 +346,8 @@ def load_dataset(
     bundled_masks = root / f"{name}_masks"
     if mask_directory is None and masks and bundled_masks.is_dir():
         mask_directory = bundled_masks
+    # the masks are read whole or not at all, and an incomplete tree is an
+    # error naming the first image without a mask, never a silent omission
     dataset = load_image_folder(
         root / name, name=name, classes=classes, color=color,
         mask_directory=mask_directory if masks else None,
